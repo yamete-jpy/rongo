@@ -94,18 +94,6 @@ fn on_disk(app: &RongoApp) -> serde_json::Value {
     }
 }
 
-/// `last_update_check` on disk, in ms.
-fn checked_at(app: &RongoApp) -> Option<i64> {
-    on_disk(app)["last_update_check"].as_str().map(|t| rongo_core::bson::DateTime::parse_rfc3339_str(t).unwrap().timestamp_millis())
-}
-
-/// RFC 3339 text for `ms_ago` milliseconds before now.
-fn ago(ms_ago: i64) -> String {
-    rongo_core::bson::DateTime::from_millis(rongo_core::bson::DateTime::now().timestamp_millis() - ms_ago).try_to_rfc3339_string().unwrap()
-}
-
-const HOUR: i64 = 60 * 60 * 1000;
-
 fn banner_shown(texts: &[String], v: Version) -> bool {
     texts.iter().any(|t| *t == update::available(v))
 }
@@ -122,17 +110,14 @@ fn test_apps_never_ask_github() {
 
 /// At launch rongo asks GitHub once, in the background, and when the
 /// latest release is newer than this one, a banner under the toolbar
-/// names it. When it asked is saved, so the next launch today doesn't.
+/// names it.
 #[test]
 fn a_newer_release_shows_a_banner_under_the_toolbar() {
     let (hooks, stub) = github(Ok(answer(newer(1))));
-    let before = rongo_core::bson::DateTime::now().timestamp_millis();
     let (ctx, mut app) = app_with(TempDir::new(), hooks);
     answered(&ctx, &mut app);
     assert_eq!(stub.asked(), 1);
     assert_eq!(app.update.found.as_ref().map(|r| (r.version, r.url.clone())), Some((newer(1), page(newer(1)))));
-    let at = checked_at(&app).expect("when it asked is saved");
-    assert!(at >= before - 1000 && at <= rongo_core::bson::DateTime::now().timestamp_millis(), "{at}");
 
     let mut frame = eframe::Frame::_new_kittest();
     let mut out = ctx.run_ui(frame_input(), |ui| eframe::App::ui(&mut app, ui, &mut frame));
@@ -190,9 +175,8 @@ fn later_hides_the_banner_until_a_newer_release() {
     assert_eq!(app.settings.skipped_version, Some(newer(1)));
     assert_eq!(on_disk(&app)["skipped_version"], newer(1).to_string());
 
-    // The next launches, a day later: the same release, then a newer one.
-    let mut saved = on_disk(&app);
-    saved["last_update_check"] = ago(25 * HOUR).into();
+    // The next launches: the same release, then a newer one.
+    let saved = on_disk(&app);
     for (latest, shown) in [(newer(1), false), (newer(2), true)] {
         let (hooks, stub) = github(Ok(answer(latest)));
         let (ctx, mut app) = app_with(folder_with(&saved), hooks);
@@ -272,58 +256,76 @@ fn turned_off_it_never_asks() {
     assert!(!banner_shown(&drawn_texts(&ctx, &mut app), newer(1)), "hidden once turned off");
 }
 
-/// Within a day of the last request rongo doesn't ask again; a day or
-/// more after, it does and saves the new time.
+/// rongo asks at every launch, however lately it asked before: the launch
+/// right after one that asked asks again, once, and takes a newer answer
+/// in.
 #[test]
-fn it_asks_at_most_once_a_day() {
-    // A last time an hour ahead: the clock was turned back since.
-    for (last, asks) in [(HOUR, false), (23 * HOUR, false), (25 * HOUR, true), (-HOUR, true)] {
-        let json = serde_json::json!({ "last_update_check": ago(last) });
-        let (hooks, stub) = github(Ok(answer(newer(1))));
-        let before = rongo_core::bson::DateTime::now().timestamp_millis();
-        let (ctx, mut app) = app_with(folder_with(&json), hooks);
+fn it_asks_at_every_launch() {
+    let (hooks, first) = github(Ok(answer(newer(1))));
+    let (ctx, mut app) = app_with(TempDir::new(), hooks);
+    answered(&ctx, &mut app);
+    assert_eq!(first.asked(), 1);
+    let mut saved = on_disk(&app);
+    for latest in [newer(1), newer(2)] {
+        let (hooks, stub) = github(Ok(answer(latest)));
+        let (ctx, mut next) = app_with(folder_with(&saved), hooks);
         for _ in 0..3 {
-            drawn_texts(&ctx, &mut app);
-        }
-        answered(&ctx, &mut app);
-        assert_eq!(stub.asked(), usize::from(asks), "last asked {last} ms ago");
-        if asks {
-            let at = checked_at(&app).unwrap();
-            assert!(at >= before - 1000 && at <= rongo_core::bson::DateTime::now().timestamp_millis(), "the new time is saved, not the one ahead: {at}");
-            assert!(app.update.found.is_some());
-            // The next launch, at once: nothing stuck, it doesn't ask again.
-            let (hooks, again) = github(Ok(answer(newer(1))));
-            let (ctx, mut next) = app_with(folder_with(&on_disk(&app)), hooks);
             drawn_texts(&ctx, &mut next);
-            answered(&ctx, &mut next);
-            assert_eq!(again.asked(), 0, "last asked {last} ms ago: asked once");
-        } else {
-            assert_eq!(on_disk(&app), json, "nothing written");
-            assert!(app.update.found.is_none());
         }
+        answered(&ctx, &mut next);
+        assert_eq!(stub.asked(), 1, "{latest}: asked again, once");
+        assert_eq!(next.update.found.as_ref().map(|r| r.version), Some(latest));
+        assert_eq!(on_disk(&next)["latest_version"], latest.to_string());
+        saved = on_disk(&next);
     }
 }
 
+/// Asking at every launch doesn't write settings.json at every launch: an
+/// answer naming the version already remembered leaves the file as it is
+/// (0.1.9's, with the time it last asked, stays byte for byte); a newer
+/// answer is saved, and that time, no longer kept, goes.
+#[test]
+fn an_answer_that_changes_nothing_writes_nothing() {
+    let kept = serde_json::json!({ "page_size": 75, "last_update_check": "2026-12-08T03:00:00Z", "latest_version": newer(1).to_string() });
+    let (hooks, stub) = github(Ok(answer(newer(1))));
+    let (ctx, mut app) = app_with(folder_with(&kept), hooks);
+    answered(&ctx, &mut app);
+    assert_eq!(stub.asked(), 1);
+    assert!(app.update.found.is_some());
+    assert_eq!(std::fs::read_to_string(app.settings_path.as_ref().unwrap()).unwrap(), kept.to_string(), "not written again");
+
+    let (hooks, _stub) = github(Ok(answer(newer(2))));
+    let (ctx, mut app) = app_with(folder_with(&kept), hooks);
+    answered(&ctx, &mut app);
+    assert!(app.toasts.is_empty(), "0.1.9's file reads as any other");
+    let disk = on_disk(&app);
+    assert_eq!((disk["page_size"].as_i64(), disk["latest_version"].as_str()), (Some(75), Some(newer(2).to_string().as_str())));
+    assert!(disk.get("last_update_check").is_none(), "{disk}");
+}
+
 /// A newer release found once is remembered: the banner shows at every
-/// launch, without asking GitHub, also on a day the check fails, until
+/// launch, before GitHub answers and also when that check fails, until
 /// Later hides it or rongo is that version or newer. A newer answer
 /// replaces it.
 #[test]
 fn a_found_update_shows_at_every_launch_until_later_or_an_update() {
-    // Found at the first launch, remembered for the next one the same day.
+    // Found at the first launch, remembered for the next one: offline
+    // there, the banner is the remembered release's, from the first frame.
     let (hooks, _stub) = github(Ok(answer(newer(1))));
     let (ctx, mut app) = app_with(TempDir::new(), hooks);
     answered(&ctx, &mut app);
     assert_eq!(app.settings.latest_version, Some(newer(1)));
     assert_eq!(on_disk(&app)["latest_version"], newer(1).to_string());
-    let (hooks, stub) = github(Ok(answer(newer(1))));
+    let (hooks, stub) = github(Err("offline".to_string()));
     let (ctx, mut next) = app_with(folder_with(&on_disk(&app)), hooks);
-    assert!(banner_shown(&drawn_texts(&ctx, &mut next), newer(1)), "the same day");
-    assert_eq!(stub.asked(), 0, "without asking");
+    assert!(banner_shown(&drawn_texts(&ctx, &mut next), newer(1)), "before any answer");
+    answered(&ctx, &mut next);
+    assert_eq!(stub.asked(), 1, "it asked all the same");
+    assert!(banner_shown(&drawn_texts(&ctx, &mut next), newer(1)), "the failed check leaves it");
     assert_eq!(next.update.found.as_ref().map(|r| r.url.clone()), Some(page(newer(1))), "its release's page");
 
-    let remembered = |latest: Version, skipped: Option<Version>, last: i64| {
-        let mut json = serde_json::json!({ "latest_version": latest.to_string(), "last_update_check": ago(last) });
+    let remembered = |latest: Version, skipped: Option<Version>| {
+        let mut json = serde_json::json!({ "latest_version": latest.to_string() });
         if let Some(s) = skipped {
             json["skipped_version"] = s.to_string().into();
         }
@@ -331,11 +333,12 @@ fn a_found_update_shows_at_every_launch_until_later_or_an_update() {
     };
     let running = Version::running().unwrap();
     for (why, json, reply, shown) in [
-        ("a day later, offline", remembered(newer(1), None, 25 * HOUR), Err("offline".to_string()), Some(newer(1))),
-        ("hidden by Later", remembered(newer(1), Some(newer(1)), HOUR), Ok(answer(newer(1))), None),
-        ("updated to it", remembered(running, None, HOUR), Ok(answer(running)), None),
-        ("a newer answer replaces it", remembered(newer(1), None, 25 * HOUR), Ok(answer(newer(2))), Some(newer(2))),
-        ("a newer answer, after Later", remembered(newer(1), Some(newer(1)), 25 * HOUR), Ok(answer(newer(2))), Some(newer(2))),
+        ("offline", remembered(newer(1), None), Err("offline".to_string()), Some(newer(1))),
+        ("hidden by Later", remembered(newer(1), Some(newer(1))), Ok(answer(newer(1))), None),
+        ("hidden by Later, offline", remembered(newer(1), Some(newer(1))), Err("offline".to_string()), None),
+        ("updated to it", remembered(running, None), Ok(answer(running)), None),
+        ("a newer answer replaces it", remembered(newer(1), None), Ok(answer(newer(2))), Some(newer(2))),
+        ("a newer answer, after Later", remembered(newer(1), Some(newer(1))), Ok(answer(newer(2))), Some(newer(2))),
     ] {
         let (hooks, _stub) = github(reply);
         let (ctx, mut app) = app_with(folder_with(&json), hooks);
@@ -351,8 +354,8 @@ fn a_found_update_shows_at_every_launch_until_later_or_an_update() {
     }
 }
 
-/// The launch check saves when it asked, and what it found, on its own
-/// thread: no settings write holds up a frame. The file is written before
+/// The launch check saves what it found on its own thread: no settings
+/// write holds up a frame. The file is written before
 /// the app has drawn a single frame to take the answer in.
 #[test]
 fn the_launch_check_saves_off_the_ui_thread() {
@@ -364,15 +367,13 @@ fn the_launch_check_saves_off_the_ui_thread() {
         assert!(Instant::now() < end, "timed out waiting for the check to save");
         std::thread::sleep(Duration::from_millis(5));
     }
-    let saved = Settings::read(&path).unwrap().unwrap();
-    assert!(saved.last_update_check.is_some() && saved.latest_version == Some(newer(1)));
+    assert_eq!(Settings::read(&path).unwrap().unwrap().latest_version, Some(newer(1)));
     assert!(app.update.job.is_some(), "no frame took the answer in: the UI thread wrote nothing");
 }
 
 /// Offline, blocked, rate-limited, or an answer it doesn't expect: no
-/// banner and no message, and no time saved: it isn't today's check, so
-/// the next launch asks again. An answer that read (the same version, say)
-/// is today's check.
+/// banner and no message, and nothing saved. An answer that read (the
+/// same version, say) is saved, banner or not.
 #[test]
 fn a_failed_check_shows_and_says_nothing() {
     let older = Version::running().unwrap();
@@ -393,30 +394,10 @@ fn a_failed_check_shows_and_says_nothing() {
         let texts = drawn_texts(&ctx, &mut app);
         assert!(!texts.iter().any(|t| t.contains("is available")), "{why}: {texts:?}");
         assert!(app.toasts.is_empty(), "{why}: nothing said");
-        let read = why == "the same version";
-        assert_eq!(checked_at(&app).is_some(), read, "{why}: only an answer that read counts as today's request");
-        assert_eq!(app.settings.last_update_check.is_some(), read, "{why}: nor in memory");
+        let read = (why == "the same version").then_some(older);
+        assert_eq!(on_disk(&app)["latest_version"].as_str().map(str::to_string), read.map(|v| v.to_string()), "{why}: only an answer that read is saved");
+        assert_eq!(app.settings.latest_version, read, "{why}: nor in memory");
     }
-}
-
-/// A launch before the network is up leaves no check time, in the file or
-/// (so a later Save in Settings can't write one) in memory; the next launch
-/// asks again.
-#[test]
-fn a_failed_check_is_asked_again_at_the_next_launch() {
-    let (hooks, stub) = github(Err("Connection refused".to_string()));
-    let (ctx, mut app) = app_with(TempDir::new(), hooks);
-    answered(&ctx, &mut app);
-    assert_eq!(stub.asked(), 1);
-    app.settings_action(SettingsAction::Save(Settings { page_size: 75, ..app.settings.clone() }));
-    assert_eq!(on_disk(&app)["page_size"].as_i64(), Some(75));
-    assert_eq!(checked_at(&app), None, "a Save in Settings writes no check time either");
-    let (hooks, again) = github(Ok(answer(newer(1))));
-    let (ctx, mut next) = app_with(folder_with(&on_disk(&app)), hooks);
-    drawn_texts(&ctx, &mut next);
-    answered(&ctx, &mut next);
-    assert_eq!(again.asked(), 1, "asked again");
-    assert!(checked_at(&next).is_some() && next.update.found.is_some());
 }
 
 /// Saving Settings keeps what the update check saved meanwhile: the
@@ -427,14 +408,13 @@ fn saving_settings_keeps_what_the_update_check_saved() {
     let (ctx, mut app) = app_with(TempDir::new(), hooks);
     answered(&ctx, &mut app);
     // As a dialog opened before the answer and Later has them.
-    let opened_before = Settings { last_update_check: None, latest_version: None, ..app.settings.clone() };
+    let opened_before = Settings { latest_version: None, ..app.settings.clone() };
     assert_eq!(opened_before.skipped_version, None);
     click_text(&ctx, &mut app, "Later", |t| t == "Later");
     app.settings_action(SettingsAction::Save(Settings { page_size: 75, ..opened_before }));
     assert_eq!((app.settings.page_size, app.settings.skipped_version, app.settings.latest_version), (75, Some(newer(1)), Some(newer(1))));
     let disk = on_disk(&app);
     assert_eq!((disk["page_size"].as_i64(), disk["skipped_version"].as_str(), disk["latest_version"].as_str()), (Some(75), Some(newer(1).to_string().as_str()), Some(newer(1).to_string().as_str())));
-    assert!(checked_at(&app).is_some());
 }
 
 /// What the update check saves goes into settings.json as it is on disk,

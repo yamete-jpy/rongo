@@ -255,6 +255,43 @@ fn disconnect_stops_running_scripts() {
     }
 }
 
+/// Disconnect closes that connection's tabs, and the tab on screen stays
+/// on screen when it is another connection's. (The index was kept, not
+/// the tab: with the closed tabs to its left, the tab that slid into its
+/// place showed instead, an IntelliShell on another server.)
+#[test]
+fn disconnect_keeps_the_tab_on_screen() {
+    let (ctx, mut app, a) = connected_mock_app();
+    step_until(&ctx, &mut app, "the demo script finishes", |a| !a.tabs.iter().any(|t| matches!(&t.kind, TabKind::Shell(s) if s.is_running() || s.run_when_ready)));
+    let b = connect_mock_b(&ctx, &mut app);
+    let mut profile = ConnectionProfile::mock();
+    profile.id = uuid::Uuid::new_v4();
+    profile.name = "Mock C".into();
+    let c = profile.conn_id();
+    app.connect(profile);
+    step_until(&ctx, &mut app, "Mock C connects", |a| matches!(a.conns.get(&c).map(|c| &c.status), Some(Status::Connected(_))));
+    app.open_shell(b, None, Some("db.x.find()".into()));
+    let on_b = app.tabs.last().expect("a tab").id;
+    app.open_shell(c, None, Some("db.x.find()".into()));
+    // The demo connection's tab is left of both (after the Welcome tab).
+    assert_eq!(app.tabs.iter().map(|t| t.conn()).collect::<Vec<_>>(), [None, Some(a), Some(b), Some(c)]);
+    app.active_tab = app.tabs.iter().position(|t| t.id == on_b).expect("open");
+
+    app.tree_action(TreeAction::Disconnect(a));
+    assert_eq!(app.tabs.iter().map(|t| t.conn()).collect::<Vec<_>>(), [None, Some(b), Some(c)]);
+    assert_eq!(app.tabs[app.active_tab].id, on_b, "the shell on Mock B stays on screen, not the one on {:?}", app.tabs[app.active_tab].conn().map(|c| app.conns[&c].profile.name.clone()));
+
+    // The tab on screen closed with its connection: the one after it shows.
+    let on_c = app.tabs.last().expect("a tab").id;
+    app.tree_action(TreeAction::Disconnect(b));
+    assert_eq!(app.tabs.iter().map(|t| t.conn()).collect::<Vec<_>>(), [None, Some(c)]);
+    assert_eq!(app.tabs[app.active_tab].id, on_c);
+    // The last tab's: the one left of it.
+    app.tree_action(TreeAction::Disconnect(c));
+    assert_eq!(app.tabs.iter().map(|t| t.conn()).collect::<Vec<_>>(), [None]);
+    assert_eq!(app.active_tab, 0);
+}
+
 /// Only the latest Connect speaks for a connection. An earlier attempt,
 /// given up on by Disconnect (then Connect again, as Save & Connect
 /// does), used to mark the working connection failed when it timed out

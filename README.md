@@ -55,7 +55,7 @@ To try rongo without a server, start it with a demo database: `/Applications/ron
 
 ## Update
 
-rongo checks for a new release once a day and shows a banner with the command to run.
+rongo checks for a new release each time it starts and shows a banner with the command to run.
 
 **macOS**:
 
@@ -111,7 +111,7 @@ rongo จะให้ตั้ง **master password** ไว้ล็อกท�
 
 ### อัปเดต
 
-rongo เช็คเวอร์ชันใหม่วันละครั้ง ถ้ามีจะขึ้นแถบแจ้งพร้อมคำสั่ง (มีปุ่ม Copy)
+rongo เช็คเวอร์ชันใหม่ทุกครั้งที่เปิดแอป ถ้ามีจะขึ้นแถบแจ้งพร้อมคำสั่ง (มีปุ่ม Copy)
 
 Mac:
 

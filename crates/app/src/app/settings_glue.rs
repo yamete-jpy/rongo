@@ -136,7 +136,6 @@ impl RongoApp {
         self.settings_dialog = None;
         // The update check's, as it keeps them now: the dialog doesn't edit
         // them, and a Later since it opened stays.
-        s.last_update_check = self.settings.last_update_check;
         s.skipped_version = self.settings.skipped_version;
         s.latest_version = self.settings.latest_version;
         s.apply();

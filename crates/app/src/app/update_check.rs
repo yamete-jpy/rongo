@@ -2,7 +2,6 @@
 //! banner under the toolbar, Open Download Page and Later.
 
 use egui::Ui;
-use rongo_core::bson::DateTime;
 
 use crate::job::Job;
 use crate::settings::Settings;
@@ -12,13 +11,13 @@ use crate::update::{self, BannerAction, Release, Version};
 use super::RongoApp;
 
 impl RongoApp {
-    /// At launch, while the check is on in Settings: the banner for a newer
-    /// version an earlier check found (no request needed), and, unless
-    /// rongo asked within the last day or has no request to make (test
+    /// At every launch, while the check is on in Settings: the banner for a
+    /// newer version an earlier check found (before any answer, and when
+    /// this check fails), and, unless rongo has no request to make (test
     /// apps), a request for the latest release on a thread of its own. That
-    /// thread also saves when it asked and what it found (only for an answer
-    /// that read: a failed check isn't today's), so no settings write holds
-    /// up a frame.
+    /// thread also saves what it found (only for an answer that read: a
+    /// failed check leaves the version remembered), so no settings write
+    /// holds up a frame.
     pub(super) fn start_update_check(&mut self) {
         let Some(running) = Version::running() else { return };
         if !self.settings.check_updates {
@@ -27,22 +26,18 @@ impl RongoApp {
         let skipped = self.settings.skipped_version;
         self.update.found = self.settings.latest_version.map(Release::remembered).filter(|r| update::offer(r, running, skipped));
         let Some(fetch) = self.update.hooks.fetch.clone() else { return };
-        let now = DateTime::now();
-        if !update::due(self.settings.last_update_check, now) {
-            return;
-        }
         let (path, fallback) = (self.settings_path.clone(), self.settings.clone());
         self.update.job = Some(Job::start(&self.ctx, "update-check", move |_| {
             let release = fetch().ok().and_then(|body| update::parse_release(&body));
-            // Only an answer that read (newer or not) is today's check: a
-            // failed one (offline at launch, say) saves nothing, so the next
-            // launch asks again. Into the file as it is on disk; a failure
-            // to save is said nowhere: at worst rongo asks again sooner.
-            if let (Some(path), Some(release)) = (path, &release) {
-                let _ = Settings::change_on_disk(&path, &fallback, |s| {
-                    s.last_update_check = Some(now);
-                    s.latest_version = Some(release.version);
-                });
+            // Only an answer that read (newer or not) is saved: a failed one
+            // (offline at launch, say) leaves the version remembered, and so
+            // does one naming that version again (most launches: no write).
+            // Into the file as it is on disk; a failure to save is said
+            // nowhere: at worst the next launch's banner waits for its answer.
+            if let (Some(path), Some(release)) = (path, &release)
+                && fallback.latest_version != Some(release.version)
+            {
+                let _ = Settings::change_on_disk(&path, &fallback, |s| s.latest_version = Some(release.version));
             }
             release
         }));
@@ -57,9 +52,7 @@ impl RongoApp {
         if let Some(done) = self.update.job.as_ref().and_then(|j| j.poll()) {
             self.update.job = None;
             if let Ok(Some(release)) = done {
-                // As saved: in memory only now, so a Save in Settings during a
-                // check that then fails writes no check time.
-                self.settings.last_update_check = Some(DateTime::now());
+                // As its thread left it on disk.
                 self.settings.latest_version = Some(release.version);
                 let skipped = self.settings.skipped_version;
                 self.update.found = Some(release).filter(|r| Version::running().is_some_and(|running| update::offer(r, running, skipped)));

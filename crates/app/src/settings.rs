@@ -38,11 +38,8 @@ pub struct Settings {
     pub timezone: DisplayTz,
     pub page_size: i64,
     pub history: HistorySettings,
-    /// Ask GitHub at launch, at most once a day, whether a newer rongo is out.
+    /// Ask GitHub at every launch whether a newer rongo is out.
     pub check_updates: bool,
-    /// When rongo last asked (UTC). Kept by the update check, not the dialog.
-    #[serde(with = "update::rfc3339")]
-    pub last_update_check: Option<rongo_core::bson::DateTime>,
     /// The version Later hid: no banner for it, only for a newer one. Kept
     /// by the update check, not the dialog.
     #[serde(with = "update::version_text")]
@@ -62,7 +59,6 @@ impl Default for Settings {
             page_size: 50,
             history: HistorySettings::default(),
             check_updates: true,
-            last_update_check: None,
             skipped_version: None,
             latest_version: None,
         }
@@ -518,7 +514,7 @@ impl SettingsDialog {
         ui.add_space(10.0);
         ui.label(RichText::new("Updates").strong());
         ui.checkbox(&mut self.draft.check_updates, UPDATE_SWITCH);
-        ui.weak("At most once a day, rongo asks GitHub for its latest release, sending only its own version, and says when a newer one is out. It never downloads or installs anything itself.");
+        ui.weak("Each time it starts, rongo asks GitHub for its latest release, sending only its own version, and says when a newer one is out. It never downloads or installs anything itself.");
         // Last: seldom used, and Reset… is the most drastic thing here.
         ui.add_space(10.0);
         self.master_password_ui(ui, action);
@@ -839,7 +835,6 @@ mod tests {
             page_size: 200,
             history,
             check_updates: false,
-            last_update_check: Some(rongo_core::bson::DateTime::from_millis(1_800_000_000_000)),
             skipped_version: crate::update::Version::parse("0.1.6"),
             latest_version: crate::update::Version::parse("0.1.7"),
         };
@@ -848,7 +843,11 @@ mod tests {
         let old: Settings = serde_json::from_str(r#"{"page_size": 75}"#).unwrap();
         assert_eq!((old.page_size, old.open_collection_in, old.timezone), (75, OpenIn::IntelliShell, DisplayTz::Utc));
         assert_eq!(old.history, HistorySettings::default(), "a file from before Collection History");
-        assert_eq!((old.check_updates, old.last_update_check, old.skipped_version, old.latest_version), (true, None, None, None), "a file from before the update check");
+        assert_eq!((old.check_updates, old.skipped_version, old.latest_version), (true, None, None), "a file from before the update check");
+        // 0.1.9 and older kept when they last asked: a field no longer read, never an unreadable file.
+        let dated: Settings = serde_json::from_str(r#"{"page_size": 75, "last_update_check": "2026-12-08T03:00:00Z", "latest_version": "0.1.7"}"#).unwrap();
+        assert_eq!((dated.page_size, dated.latest_version), (75, crate::update::Version::parse("0.1.7")));
+        assert!(!serde_json::to_string(&dated).unwrap().contains("last_update_check"), "and no longer written");
         let partial: Settings = serde_json::from_str(r#"{"history": {"keep_days": 3}}"#).unwrap();
         assert_eq!(partial.history, HistorySettings { keep_days: 3, ..HistorySettings::default() });
     }
@@ -860,11 +859,11 @@ mod tests {
         assert_eq!((h.enabled, h.deletes, h.updates, h.keep_days, h.max_mb), (true, true, true, 30, 1024));
     }
 
-    /// The update check is on by default; it has never asked, and Later hid nothing.
+    /// The update check is on by default; it has found nothing, and Later hid nothing.
     #[test]
     fn the_update_check_is_on_by_default() {
         let s = Settings::default();
-        assert_eq!((s.check_updates, s.last_update_check, s.skipped_version, s.latest_version), (true, None, None, None));
+        assert_eq!((s.check_updates, s.skipped_version, s.latest_version), (true, None, None));
     }
 
     /// Settings written from two threads at once (a Save, and the update

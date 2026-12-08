@@ -75,6 +75,10 @@ impl RongoApp {
         // Its writes still running keep its name in the Operations panel.
         self.log_sent();
         self.conns.remove(&cid);
+        // The tab on screen stays on screen when it is another connection's
+        // (the tabs closed to its left move it down the bar); closed itself,
+        // the tab after it shows, as when a tab is closed.
+        let stays_before = self.tabs.iter().take(self.active_tab).filter(|t| t.conn() != Some(cid)).count();
         let (gone, kept): (Vec<Tab>, Vec<Tab>) = std::mem::take(&mut self.tabs).into_iter().partition(|t| t.conn() == Some(cid));
         self.tabs = kept;
         let stopped = gone.into_iter().map(|t| self.tab_closed(t)).filter(|&s| s).count();
@@ -82,7 +86,7 @@ impl RongoApp {
             let id = self.next_tab();
             self.tabs.push(Tab { id, kind: TabKind::Welcome });
         }
-        self.active_tab = self.active_tab.min(self.tabs.len() - 1);
+        self.active_tab = stays_before.min(self.tabs.len() - 1);
         if self.sidebar.selection.conn == Some(cid) {
             self.sidebar.selection = sidebar::Selection::default();
         }

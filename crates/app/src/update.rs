@@ -1,20 +1,19 @@
-//! The update check: at launch, at most once a day, rongo asks GitHub for
-//! its latest release on a thread of its own, and a banner under the
-//! toolbar says when that is newer than the running version; the newest
-//! version found is remembered (Settings' `latest_version`), so the banner
-//! shows at every launch until Later or an update. rongo never
-//! downloads or installs anything itself, and a check that fails (offline,
-//! blocked, rate-limited, an answer it doesn't expect) shows and says
-//! nothing. The request (`fetch_latest`) and the browser (`open_page`) are
-//! the app's `Hooks`: test apps get none, or stubs, never the real ones.
+//! The update check: at every launch rongo asks GitHub for its latest
+//! release on a thread of its own, and a banner under the toolbar says
+//! when that is newer than the running version; the newest version found
+//! is remembered (Settings' `latest_version`), so the banner shows at
+//! every launch, before the answer and without one, until Later or an
+//! update. rongo never downloads or installs anything itself, and a check
+//! that fails (offline, blocked, rate-limited, an answer it doesn't
+//! expect) changes and says nothing. The request (`fetch_latest`) and the
+//! browser (`open_page`) are the app's `Hooks`: test apps get none, or
+//! stubs, never the real ones.
 
 use std::fmt;
 use std::sync::Arc;
 
 use egui::{Align, Layout, RichText, Ui};
 use egui_phosphor::regular as icon;
-use rongo_core::bson::DateTime;
-
 use crate::job::Job;
 use crate::theme;
 
@@ -31,9 +30,6 @@ pub const LATEST_PAGE: &str = "https://github.com/yamete-jpy/rongo/releases/late
 
 /// The most of an answer that is read: GitHub's is a few KB.
 pub const MAX_BODY: usize = 1 << 20;
-
-/// How often rongo asks, at most.
-const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// The Homebrew line's command (macOS). `brew update` first: `brew upgrade`
 /// alone may not see the new release yet (Homebrew refreshes its copy of
@@ -125,15 +121,6 @@ pub fn page_url(html_url: Option<&str>) -> String {
         Some(rest) if rest == "latest" || rest.strip_prefix("tag/").is_some_and(plain) => format!("{RELEASES}{rest}"),
         _ => LATEST_PAGE.into(),
     }
-}
-
-/// Whether to ask now, last asked at `last`: never asked, a day or more
-/// ago, or "later" than now (the clock was turned back).
-pub fn due(last: Option<DateTime>, now: DateTime) -> bool {
-    last.is_none_or(|last| {
-        let since = now.timestamp_millis().saturating_sub(last.timestamp_millis());
-        !(0..DAY_MS).contains(&since)
-    })
 }
 
 /// Whether the banner offers `release`: newer than the running version and,
@@ -270,24 +257,6 @@ pub fn banner(ui: &mut Ui, release: &Release) -> Option<BannerAction> {
         });
     });
     action
-}
-
-/// Settings' `last_update_check`: RFC 3339 text in UTC. Text that doesn't
-/// read as a time is no time (the next launch asks).
-pub mod rfc3339 {
-    use rongo_core::bson::DateTime;
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(t: &Option<DateTime>, s: S) -> Result<S::Ok, S::Error> {
-        match t.and_then(|t| t.try_to_rfc3339_string().ok()) {
-            Some(text) => s.serialize_some(&text),
-            None => s.serialize_none(),
-        }
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<DateTime>, D::Error> {
-        Ok(Option::<String>::deserialize(d)?.and_then(|t| DateTime::parse_rfc3339_str(t).ok()))
-    }
 }
 
 /// Settings' `skipped_version`: "0.1.6". Text that isn't a version is none
@@ -435,23 +404,6 @@ mod tests {
         assert_eq!(page_url(Some(&r.url)), r.url);
     }
 
-    /// rongo asks at most once a day: not again within 24 hours of the last
-    /// time, but when it never asked, a day or more ago, or when the last
-    /// time is ahead of the clock (turned back since).
-    #[test]
-    fn asks_at_most_once_a_day() {
-        let now = DateTime::from_millis(1_800_000_000_000);
-        let ago = |ms: i64| Some(DateTime::from_millis(now.timestamp_millis() - ms));
-        let hour = 60 * 60 * 1000;
-        assert!(due(None, now), "never asked");
-        assert!(!due(Some(now), now));
-        assert!(!due(ago(hour), now));
-        assert!(!due(ago(24 * hour - 1), now));
-        assert!(due(ago(24 * hour), now));
-        assert!(due(ago(30 * 24 * hour), now));
-        assert!(due(ago(-hour), now), "the clock was turned back");
-    }
-
     /// The banner offers a release newer than this one; Later hides that
     /// version, but not a newer one.
     #[test]
@@ -515,24 +467,22 @@ mod tests {
         }
     }
 
-    /// The bookkeeping Settings keeps reads back; text that isn't a time or
-    /// a version is none rather than an unreadable settings file.
+    /// The bookkeeping Settings keeps reads back; text that isn't a version
+    /// is none rather than an unreadable settings file.
     #[test]
     fn bookkeeping_reads_back() {
         #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
         struct Kept {
-            #[serde(with = "rfc3339", default)]
-            at: Option<DateTime>,
             #[serde(with = "version_text", default)]
             skipped: Option<Version>,
         }
-        let kept = Kept { at: Some(DateTime::from_millis(1_800_000_000_000)), skipped: Some(v(0, 1, 6)) };
+        let kept = Kept { skipped: Some(v(0, 1, 6)) };
         let json = serde_json::to_string(&kept).unwrap();
-        assert_eq!(json, r#"{"at":"2027-01-15T08:00:00Z","skipped":"0.1.6"}"#);
+        assert_eq!(json, r#"{"skipped":"0.1.6"}"#);
         assert_eq!(serde_json::from_str::<Kept>(&json).unwrap(), kept);
-        let none = Kept { at: None, skipped: None };
-        assert_eq!(serde_json::from_str::<Kept>(r#"{"at": "yesterday", "skipped": "v0.1.6"}"#).unwrap(), none);
-        assert_eq!(serde_json::from_str::<Kept>(r#"{"at": null, "skipped": null}"#).unwrap(), none);
+        let none = Kept { skipped: None };
+        assert_eq!(serde_json::from_str::<Kept>(r#"{"skipped": "v0.1.6"}"#).unwrap(), none);
+        assert_eq!(serde_json::from_str::<Kept>(r#"{"skipped": null}"#).unwrap(), none);
         assert_eq!(serde_json::from_str::<Kept>("{}").unwrap(), none);
     }
 }

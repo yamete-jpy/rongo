@@ -284,7 +284,7 @@ impl CodeEditor {
                 return l.galley.clone();
             }
             let job = highlight::layout_job(buf.as_str(), theme::mono(13.5), wrap);
-            let galley = ui.fonts_mut(|f| f.layout_job(job));
+            let galley = theme::one_glyph_per_char(ui.fonts_mut(|f| f.layout_job(job)));
             laid = Some(Laid { text: buf.as_str().to_owned(), wrap, galley: galley.clone(), probe });
             galley
         };
@@ -724,6 +724,39 @@ mod tests {
         let scaled = galley(&e);
         assert!(!Arc::ptr_eq(&typed, &scaled), "laid out again for the new scale");
         assert_eq!(scaled.pixels_per_point, 2.0);
+    }
+
+    /// The caret after Thai text with ำ in it is at the end of the text, in
+    /// a font with OpenType Thai tables (Windows'): the script's layout has a
+    /// glyph for each character (`theme::one_glyph_per_char`; it had one more
+    /// for each ำ, and the caret was a glyph short for each). (No such font
+    /// on this computer: nothing is checked.)
+    #[test]
+    fn the_caret_follows_thai_with_sara_am_in_the_script() {
+        for path in crate::theme::opentype_thai_fonts() {
+            let ctx = crate::theme::thai_ctx(&path);
+            let text = "db.x.find({ name: \"คำ น้ำ\" })";
+            let mut e = CodeEditor::new(Id::new("ed"), text);
+            let fields = |_: &str| None;
+            let mut caret = None;
+            for _ in 0..2 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 500.0))), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    ui.memory_mut(|m| m.request_focus(e.id));
+                    e.ui(ui, &Vec::new, &fields);
+                    let mut state = TextEdit::load_state(ui.ctx(), e.id).unwrap_or_default();
+                    state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(text.chars().count()))));
+                    state.store(ui.ctx(), e.id);
+                });
+                out.textures_delta.clear();
+                let galley = e.laid.as_ref().expect("laid out").galley.clone();
+                let row = &galley.rows[0];
+                assert_eq!(row.glyphs.len(), text.chars().count(), "{}", path.display());
+                caret = Some((galley.pos_from_cursor(CCursor::new(e.cursor)).min.x, row.pos.x + row.size.x));
+            }
+            let (at, end) = caret.expect("drawn");
+            assert_eq!((e.cursor, at), (text.chars().count(), end), "{}: the caret at the end of the line", path.display());
+        }
     }
 
     /// With the find bar open, the matches in view are marked behind the

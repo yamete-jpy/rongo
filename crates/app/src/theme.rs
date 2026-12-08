@@ -350,10 +350,86 @@ impl CodeLayout {
         } else {
             crate::highlight::layout_job(text, font, wrap)
         };
-        let galley = ui.fonts_mut(|f| f.layout_job(job));
+        let galley = one_glyph_per_char(ui.fonts_mut(|f| f.layout_job(job)));
         self.last = Some((key, galley.clone()));
         galley
     }
+}
+
+/// Thai SARA AM (ำ) and Lao AM (ຳ): the text shaper draws each as two
+/// glyphs, the ring above and the stem.
+const SPLIT_VOWELS: [char; 2] = ['\u{0E33}', '\u{0EB3}'];
+
+/// `galley` with one glyph entry for each character of its rows, which
+/// egui's carets and selections count on: a caret's place is the glyph at its
+/// column. egui's layout keeps that only where a cluster has more characters
+/// than glyphs (epaint 0.36 to 0.38, `emit_continuation_glyphs`); with a font
+/// that has OpenType Thai tables (Windows' Leelawadee UI, Tahoma) a line had
+/// one glyph more for each ำ in it, and every caret after one was drawn a
+/// glyph to the left. This takes the ring's entry out of such a line (a
+/// row's mesh, which is what is drawn, is built by then). A line whose
+/// glyphs don't add up that way is left as it is, and so is a galley with no
+/// such vowel: it comes back as it was given, not copied.
+pub fn one_glyph_per_char(mut galley: std::sync::Arc<egui::Galley>) -> std::sync::Arc<egui::Galley> {
+    let surplus = surplus_glyphs(&galley);
+    if !surplus.is_empty() {
+        let rows = &mut std::sync::Arc::make_mut(&mut galley).rows;
+        // Last first: an index is of the row as laid out.
+        for (row, at) in surplus.into_iter().rev() {
+            std::sync::Arc::make_mut(&mut rows[row].row).glyphs.remove(at);
+        }
+    }
+    galley
+}
+
+/// The glyph entries `one_glyph_per_char` takes out, as (row, index in its
+/// glyphs), in order.
+fn surplus_glyphs(galley: &egui::Galley) -> Vec<(usize, usize)> {
+    let mut surplus = Vec::new();
+    let text = galley.job.text.as_str();
+    if !text.contains(SPLIT_VOWELS) {
+        return surplus;
+    }
+    let rows = &galley.rows;
+    // The first row of the line.
+    let mut next = 0;
+    for line in text.split('\n') {
+        // Rows that aren't the text's lines (cut short): nothing is known.
+        if next >= rows.len() {
+            return Vec::new();
+        }
+        let first = next;
+        let mut last = first;
+        while !rows[last].ends_with_newline && last + 1 < rows.len() {
+            last += 1;
+        }
+        next = last + 1;
+        let vowels = line.chars().filter(|c| SPLIT_VOWELS.contains(c)).count();
+        let glyphs: usize = rows[first..=last].iter().map(|r| r.glyphs.len()).sum();
+        if vowels == 0 || glyphs != line.chars().count() + vowels {
+            continue;
+        }
+        // The line's glyph entries, through its (wrapped) rows: where each
+        // is, and its width.
+        let entries: Vec<(usize, usize, f32)> = (first..=last).flat_map(|r| rows[r].glyphs.iter().enumerate().map(move |(at, g)| (r, at, g.advance_width))).collect();
+        // A vowel is character `k` of its line: with the entries before it
+        // one for each character, entry `k` is the ring (no width, like any
+        // mark over the consonant) and the next one the stem.
+        let mut of_line = Vec::new();
+        for (k, _) in line.chars().enumerate().filter(|(_, c)| SPLIT_VOWELS.contains(c)) {
+            let n = k + of_line.len();
+            let ring = entries.get(n).filter(|e| e.2 == 0.0);
+            match (ring, entries.get(n + 1)) {
+                (Some(&(row, at, _)), Some(_)) => of_line.push((row, at)),
+                _ => {
+                    of_line.clear();
+                    break;
+                }
+            }
+        }
+        surplus.extend(of_line);
+    }
+    surplus
 }
 
 /// A dialog's error: a few lines across the dialog, cut with "…" and whole
@@ -381,9 +457,126 @@ pub fn text_edits(ctx: &egui::Context) -> usize {
     ctx.output(|o| o.events.iter().filter(|e| matches!(e, OutputEvent::ValueChanged(i) if i.typ == egui::WidgetType::TextEdit)).count())
 }
 
+/// Tests: the fonts with OpenType Thai tables on this computer: Tahoma, which
+/// macOS ships too, and on Windows also Leelawadee UI, the one the app
+/// draws Thai with there. `RONGO_THAI_FONT` names one more file (a copy of
+/// Windows' `LeelawUI.ttf`, to measure it on a Mac). The ones found are
+/// printed, for a run sent back from another computer (`--nocapture`).
+#[cfg(test)]
+pub(crate) fn opentype_thai_fonts() -> Vec<std::path::PathBuf> {
+    let mut paths = vec![std::path::PathBuf::from("/System/Library/Fonts/Supplemental/Tahoma.ttf")];
+    if let Some(w) = windows_dir(std::env::var_os("WINDIR"), std::env::var_os("SystemRoot")) {
+        paths.extend(["tahoma.ttf", "LeelawUI.ttf"].map(|f| w.join("Fonts").join(f)));
+    }
+    paths.extend(std::env::var_os("RONGO_THAI_FONT").map(std::path::PathBuf::from));
+    paths.retain(|p| p.exists());
+    println!("Thai fonts checked: {paths:?}");
+    paths
+}
+
+/// Tests: a context that draws Thai with the font file at `path` alone.
+#[cfg(test)]
+pub(crate) fn thai_ctx(path: &std::path::Path) -> egui::Context {
+    let ctx = egui::Context::default();
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert("thai".into(), std::sync::Arc::new(egui::FontData::from_owned(std::fs::read(path).unwrap())));
+    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+        fonts.families.entry(family).or_default().push("thai".into());
+    }
+    ctx.set_fonts(fonts);
+    ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+    ctx
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Carets in Thai text with ำ in it are where the text is, in a font
+    /// with OpenType Thai tables (what Windows has): the end of "คำ ab" is
+    /// at its right edge and the caret before "a" at the "a". The shaper
+    /// draws ำ as two glyphs there, and egui places a caret by counting a
+    /// glyph for each character, so every caret after an ำ was a glyph to
+    /// the left (the end of "ทำ" before its stem). What is drawn stays as
+    /// it was. (No such font on this computer: nothing is checked.)
+    #[test]
+    fn carets_are_where_thai_text_with_sara_am_is() {
+        use egui::text::{CCursor, LayoutJob};
+        for path in opentype_thai_fonts() {
+            let ctx = thai_ctx(&path);
+            let name = path.display();
+            // Wrapped too (the last one, at 40 points): a line's rows together.
+            for (text, wrap) in [("ทำ", f32::INFINITY), ("น้ำ", f32::INFINITY), ("คำ ab", f32::INFINITY), ("a ที่ b", f32::INFINITY), ("ทำ\nน้ำ คำ ab\nxyz\n", f32::INFINITY), ("คำ\r\nab", f32::INFINITY), ("ຳ ຄຳ", f32::INFINITY), ("คำ คำ คำ คำ", 40.0)] {
+                // Lao only where the font has it (Leelawadee UI; not Tahoma).
+                if text.chars().any(|c| !c.is_ascii() && !ctx.fonts_mut(|f| f.has_glyph(&mono(13.5), c))) {
+                    continue;
+                }
+                let raw = ctx.fonts_mut(|f| f.layout_job(LayoutJob::simple(text.to_string(), mono(13.5), Color32::WHITE, wrap)));
+                let fixed = one_glyph_per_char(raw.clone());
+                let glyphs = |g: &egui::Galley| g.rows.iter().map(|r| r.glyphs.len()).sum::<usize>();
+                let chars = text.chars().filter(|c| *c != '\n').count();
+                let vowels = text.chars().filter(|c| SPLIT_VOWELS.contains(c)).count();
+                // When this fails, egui keeps a glyph for each character itself: `one_glyph_per_char` can go.
+                assert_eq!(glyphs(&raw), chars + vowels, "{name}: {text:?} as egui lays it out");
+                assert_eq!(glyphs(&fixed), chars, "{name}: {text:?}");
+                assert_eq!(fixed.rows.len(), raw.rows.len());
+                for (a, b) in fixed.rows.iter().zip(&raw.rows) {
+                    assert!(a.visuals.mesh == b.visuals.mesh && a.pos == b.pos && a.size == b.size, "{name}: {text:?} is drawn as before");
+                }
+                if wrap.is_finite() {
+                    assert!(fixed.rows.len() > 1, "{name}: {text:?} wraps");
+                    continue;
+                }
+                // The caret after each line's last character is at the row's right edge.
+                let mut end = 0;
+                for (line, row) in text.split('\n').zip(&fixed.rows) {
+                    end += line.chars().count();
+                    assert_eq!(row.glyphs.len(), line.chars().count(), "{name}: the line {line:?} of {text:?}");
+                    assert_eq!(fixed.pos_from_cursor(CCursor::new(end)).min.x, row.pos.x + row.size.x, "{name}: the caret at the end of {line:?} in {text:?}");
+                    end += 1;
+                }
+            }
+            // Past an ำ, a caret is at its own character.
+            let fixed = one_glyph_per_char(ctx.fonts_mut(|f| f.layout_no_wrap("คำ ab".into(), mono(13.5), Color32::WHITE)));
+            let row = &fixed.rows[0];
+            let x_of = |c: char| row.glyphs.iter().find(|g| g.chr == c).expect("drawn").pos.x;
+            let caret = |i: usize| fixed.pos_from_cursor(CCursor::new(i)).min.x;
+            assert_eq!((caret(2), caret(3), caret(4)), (x_of(' '), x_of('a'), x_of('b')), "{name}");
+            assert!(caret(1) > 0.0 && caret(1) < caret(2), "{name}: between the consonant and ำ");
+        }
+    }
+
+    /// The code fields' layout (the document editor, the dialogs' queries)
+    /// has a glyph for each character too.
+    #[test]
+    fn a_code_fields_layout_counts_thai_right() {
+        for path in opentype_thai_fonts() {
+            let ctx = thai_ctx(&path);
+            let mut layout = CodeLayout::default();
+            let mut galley = None;
+            ctx.run_ui(egui::RawInput::default(), |ui| galley = Some(layout.galley(ui, "{ name: \"คำ\" }", mono(13.0), f32::INFINITY))).textures_delta.clear();
+            let galley = galley.expect("laid out");
+            assert_eq!(galley.rows[0].glyphs.len(), 14, "{}", path.display());
+            // Kept: the same galley again.
+            ctx.run_ui(egui::RawInput::default(), |ui| assert!(std::sync::Arc::ptr_eq(&layout.galley(ui, "{ name: \"คำ\" }", mono(13.0), f32::INFINITY), &galley))).textures_delta.clear();
+        }
+    }
+
+    /// A galley with no ำ in it comes back as it is, not copied (most
+    /// text), and one whose glyphs already count right is left alone.
+    #[test]
+    fn text_without_sara_am_is_left_as_it_is() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        for text in ["db.users.find({ name: \"สมชาย\" })\nprint(1)", "ภาษาไทย ที่ กิน", ""] {
+            let galley = ctx.fonts_mut(|f| f.layout_no_wrap(text.into(), mono(13.5), Color32::WHITE));
+            assert!(std::sync::Arc::ptr_eq(&one_glyph_per_char(galley.clone()), &galley), "{text:?}");
+        }
+        // With the fonts of this computer, whichever they are: a glyph for each character.
+        let galley = one_glyph_per_char(ctx.fonts_mut(|f| f.layout_no_wrap("ทำ น้ำ".into(), mono(13.5), Color32::WHITE)));
+        assert_eq!(galley.rows[0].glyphs.len(), 6);
+    }
 
     /// Text in the non-Latin scripts the data uses (Thai, Chinese, Lao,
     /// Khmer, Myanmar, Korean, Japanese) has glyphs in both families. Latin

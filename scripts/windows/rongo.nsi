@@ -9,6 +9,12 @@
 ; Running the installer over an older version updates it in place. The user's
 ; data (connections, settings, vault, Collection History) is kept by the
 ; uninstaller unless its "Remove my data" box is ticked.
+;
+; /S /UPDATE is how rongo's Update and Restart runs it (rongo then closes):
+; it waits for every rongo to close, moves the old rongo.exe aside, writes the
+; new one (the old one is put back if that fails) and starts rongo again in
+; every case, so a rongo that is still the old version says the update
+; wasn't installed.
 
 Unicode true
 !ifndef VERSION
@@ -48,6 +54,10 @@ VIAddVersionKey "LegalCopyright" "MIT License"
 !include MUI2.nsh
 !include LogicLib.nsh
 !include x64.nsh
+!include FileFunc.nsh
+
+; "1" when run with /UPDATE.
+Var Update
 
 !define MUI_ICON "${ICON}"
 !define MUI_UNICON "${ICON}"
@@ -93,18 +103,87 @@ FunctionEnd
 !insertmacro CheckRunning ""
 !insertmacro CheckRunning "un."
 
+; /UPDATE: rongo started this and is closing. Waits for every rongo to close:
+; rongo.exe can't be opened for writing while one runs. Checked every half
+; second; after a minute, Retry/Cancel, shown although the install is silent
+; (no /SD). Cancel fails the install (.onInstFailed starts rongo again).
+Function WaitClosed
+  StrCpy $R0 0
+  ${Do}
+    ${IfNot} ${FileExists} "$INSTDIR\rongo.exe"
+      ${Break}
+    ${EndIf}
+    ClearErrors
+    FileOpen $R1 "$INSTDIR\rongo.exe" a
+    ${IfNot} ${Errors}
+      FileClose $R1
+      ${Break}
+    ${EndIf}
+    IntOp $R0 $R0 + 1
+    ${If} $R0 >= 120
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "rongo is still open, so it can't be updated. Close every rongo window, then click Retry." IDRETRY retry
+      SetErrorLevel 5
+      Abort
+      retry:
+      StrCpy $R0 0
+    ${EndIf}
+    Sleep 500
+  ${Loop}
+FunctionEnd
+
+Function StartRongo
+  ${If} ${FileExists} "$INSTDIR\rongo.exe"
+    Exec '"$INSTDIR\rongo.exe"'
+  ${EndIf}
+FunctionEnd
+
 Function .onInit
   ${IfNot} ${RunningX64}
     MessageBox MB_ICONSTOP|MB_OK "rongo needs 64-bit Windows 10 or 11." /SD IDOK
     SetErrorLevel 3
     Abort
   ${EndIf}
+  StrCpy $Update 0
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/UPDATE" $R1
+  ${IfNot} ${Errors}
+    StrCpy $Update 1
+  ${EndIf}
+FunctionEnd
+
+; /UPDATE: the new rongo starts.
+Function .onInstSuccess
+  ${If} $Update == 1
+    Delete "$INSTDIR\rongo.exe.old"
+    Call StartRongo
+  ${EndIf}
+FunctionEnd
+
+; /UPDATE: the old rongo.exe is put back if it was moved aside, and starts;
+; it finds the note rongo left and says the update wasn't installed.
+Function .onInstFailed
+  ${If} $Update == 1
+    ${If} ${FileExists} "$INSTDIR\rongo.exe.old"
+      Delete "$INSTDIR\rongo.exe"
+      Rename "$INSTDIR\rongo.exe.old" "$INSTDIR\rongo.exe"
+    ${EndIf}
+    Call StartRongo
+  ${EndIf}
 FunctionEnd
 
 Section "-rongo" SecMain
   SetShellVarContext current
-  Call CheckRunning
+  ${If} $Update == 1
+    Call WaitClosed
+    Delete "$INSTDIR\rongo.exe.old"
+    Rename "$INSTDIR\rongo.exe" "$INSTDIR\rongo.exe.old"
+  ${Else}
+    Call CheckRunning
+  ${EndIf}
   SetOutPath "$INSTDIR"
+  ; A file that can't be written fails the install (no Ignore).
+  AllowSkipFiles off
   File "/oname=rongo.exe" "${EXE}"
   WriteUninstaller "$INSTDIR\uninstall.exe"
   CreateShortCut "$SMPROGRAMS\rongo.lnk" "$INSTDIR\rongo.exe" "" "$INSTDIR\rongo.exe" 0
@@ -128,6 +207,7 @@ Section "un.Uninstall rongo" UnMain
   SetShellVarContext current
   Call un.CheckRunning
   Delete "$INSTDIR\rongo.exe"
+  Delete "$INSTDIR\rongo.exe.old"
   Delete "$INSTDIR\uninstall.exe"
   ; Not recursive: an install folder chosen with /D= may hold other files.
   RMDir "$INSTDIR"

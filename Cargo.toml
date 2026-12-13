@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/shell", "crates/app"]
+members = ["crates/core", "crates/shell", "crates/app", "crates/sign"]
 
 [workspace.package]
 edition = "2024"
-version = "0.1.10"
+version = "0.1.11"
 license = "MIT"
 
 [workspace.dependencies]

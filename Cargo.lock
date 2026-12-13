@@ -4516,7 +4516,7 @@ dependencies = [
 
 [[package]]
 name = "rongo"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "bson",
  "crossbeam-channel",
@@ -4528,6 +4528,7 @@ dependencies = [
  "egui_kittest",
  "embed-resource",
  "image",
+ "libc",
  "memchr",
  "memmap2",
  "open",
@@ -4539,13 +4540,15 @@ dependencies = [
  "tokio",
  "ureq",
  "uuid",
+ "windows-registry",
 ]
 
 [[package]]
 name = "rongo-core"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "argon2",
+ "base64 0.22.1",
  "bson",
  "chacha20poly1305",
  "chrono",
@@ -4571,7 +4574,7 @@ dependencies = [
 
 [[package]]
 name = "rongo-shell"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "crossbeam-channel",
  "rongo-core",
@@ -4579,6 +4582,14 @@ dependencies = [
  "serde_json",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "rongo-sign"
+version = "0.1.11"
+dependencies = [
+ "directories",
+ "rongo-core",
 ]
 
 [[package]]

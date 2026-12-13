@@ -36,6 +36,9 @@ pub struct CodeEditor {
     /// The file the script was loaded from or saved to, if any: ⌘S saves
     /// to it.
     file: Option<PathBuf>,
+    /// The text rongo put there, or last loaded or saved: other text is
+    /// unsaved (`unsaved`).
+    clean: String,
     /// Give the text the keyboard focus once it is drawn.
     take_keys: bool,
 }
@@ -75,7 +78,8 @@ impl CodeEditor {
     pub fn new(id: Id, text: impl Into<String>) -> Self {
         let text = text.into();
         let history = History::new(&text);
-        Self { text, id, completion: None, cursor: 0, selection: None, error_line: None, awaiting_fields: None, laid: None, find: None, version: 0, history, file: None, take_keys: false }
+        let clean = text.clone();
+        Self { text, id, completion: None, cursor: 0, selection: None, error_line: None, awaiting_fields: None, laid: None, find: None, version: 0, history, file: None, clean, take_keys: false }
     }
 
     /// The text takes the keyboard focus when it is next drawn (after New
@@ -86,6 +90,13 @@ impl CodeEditor {
         self.take_keys = true;
     }
 
+    /// Whether the script holds text other than what rongo put there, what
+    /// was loaded and what was last saved (blank space is no script):
+    /// restarting would lose it.
+    pub fn unsaved(&self) -> bool {
+        !self.text.trim().is_empty() && self.text != self.clean
+    }
+
     /// The file the script was loaded from or saved to, if any.
     pub fn file(&self) -> Option<&Path> {
         self.file.as_deref()
@@ -94,6 +105,7 @@ impl CodeEditor {
     /// The script was saved to `path`: ⌘S saves there from now on, also
     /// after undoing or redoing back to this script.
     pub fn saved_to(&mut self, path: PathBuf) {
+        self.clean.clone_from(&self.text);
         if self.file.as_ref() != Some(&path) {
             self.history.file_named(Some(path.clone()));
             self.file = Some(path);
@@ -141,6 +153,7 @@ impl CodeEditor {
     /// text.
     pub fn set_text(&mut self, text: String, file: Option<PathBuf>) {
         let before = self.sel();
+        self.clean.clone_from(&text);
         self.text = text;
         let from = std::mem::replace(&mut self.file, file.clone());
         self.history.replaced_file(&self.text, before, Sel::at(0), from, file);
@@ -1154,6 +1167,37 @@ mod tests {
         assert_eq!(file(&s), Some(b));
         s.undo();
         assert_eq!(file(&s), Some(q), "the name it was saved under");
+    }
+
+    /// A script is unsaved once it holds text other than what rongo put
+    /// there, what was loaded and what was last saved: typing makes it
+    /// unsaved, saving or undoing back to that text doesn't. Blank space is
+    /// no script.
+    #[test]
+    fn a_script_is_unsaved_once_typed_into() {
+        let mut s = Screen::new("db.getCollection(\"p\").find({})");
+        assert!(!s.e.unsaved(), "the text rongo put there");
+        s.type_in("x");
+        assert!(s.e.unsaved(), "typed into");
+        s.undo();
+        assert!(!s.e.unsaved(), "undone back to it");
+        s.type_in("y");
+        s.e.saved_to(PathBuf::from("/tmp/p.js"));
+        assert!(!s.e.unsaved(), "saved");
+        s.type_in("z");
+        assert!(s.e.unsaved());
+        s.e.saved_to(PathBuf::from("/tmp/p.js"));
+        assert!(!s.e.unsaved(), "saved again to the same file");
+        s.e.set_text("print(\"loaded\")".into(), Some(PathBuf::from("/tmp/a.js")));
+        assert!(!s.e.unsaved(), "loaded");
+        s.e.set_text(String::new(), None);
+        assert!(!s.e.unsaved(), "New");
+        s.frame(0.15, vec![]);
+        s.type_in("  \n ");
+        assert!(!s.e.unsaved(), "blank space is no script");
+        s.type_in("print(1)");
+        assert!(s.e.unsaved());
+        assert!(!CodeEditor::new(Id::new("e"), "").unsaved());
     }
 
     /// Thai typed into the script (several characters to a cell) and

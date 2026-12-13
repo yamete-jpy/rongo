@@ -38,6 +38,7 @@ use crate::tools::ToolDialog;
 use crate::tabs::{Tab, TabKind};
 use crate::theme;
 use crate::unlock::UnlockDialog;
+use crate::view_state::ViewState;
 use crate::update::{Hooks, UpdateCheck};
 
 use history::purge_history_at_start;
@@ -80,6 +81,11 @@ pub struct RongoApp {
     settings: Settings,
     /// Where Settings are saved (in tests, a temporary folder of each app's own).
     settings_path: Option<PathBuf>,
+    /// Each collection's header sort, for its tab, IntelliShell's find()
+    /// results and the next launch (`view_state.json`, beside the settings).
+    view_state: ViewState,
+    /// A toast said that a sort could not be saved: once is enough.
+    view_state_unsaved: bool,
     settings_dialog: Option<SettingsDialog>,
     toasts: Vec<Toast>,
     /// Where Collection History is kept (`history_at()`); None without a
@@ -218,6 +224,8 @@ impl RongoApp {
             restore_ask: None,
             settings,
             settings_path: paths.settings,
+            view_state: ViewState::load(paths.view_state),
+            view_state_unsaved: false,
             settings_dialog: None,
             toasts,
             history_files: HistoryFiles::new(paths.history.clone().unwrap_or_default()),
@@ -234,7 +242,7 @@ impl RongoApp {
             reset_ask: None,
             keychain: crate::unlock::keychain(),
             keychain_forget: None,
-            update: UpdateCheck::new(hooks),
+            update: UpdateCheck::new(hooks, paths.update),
             ops: Operations::default(),
             revealing: None,
             ops_top: None,
@@ -296,23 +304,28 @@ struct AppPaths {
     profiles: Option<PathBuf>,
     vault: Option<PathBuf>,
     settings: Option<PathBuf>,
+    /// Beside the settings: `view_state.json` (each collection's header sort).
+    view_state: Option<PathBuf>,
     history: Option<PathBuf>,
+    /// The update's downloads and its note (`update::download::update_dir`).
+    update: Option<PathBuf>,
 }
 
 impl AppPaths {
     #[cfg(not(test))]
     fn new() -> Self {
-        Self::with(ProfileStore::default_path(), Settings::default_path(), directories::ProjectDirs::from("dev", "rongo", "rongo").map(|d| history_root(&d)))
+        Self::with(ProfileStore::default_path(), Settings::default_path(), directories::ProjectDirs::from("dev", "rongo", "rongo").map(|d| history_root(&d)), crate::update::download::update_dir())
     }
 
     #[cfg(test)]
     fn new(temp: &crate::test_support::TempDir) -> Self {
-        Self::with(Some(temp.0.join("profiles.json")), Some(temp.0.join("settings.json")), Some(temp.0.join("history")))
+        Self::with(Some(temp.0.join("profiles.json")), Some(temp.0.join("settings.json")), Some(temp.0.join("history")), Some(temp.0.join("update")))
     }
 
-    fn with(profiles: Option<PathBuf>, settings: Option<PathBuf>, history: Option<PathBuf>) -> Self {
+    fn with(profiles: Option<PathBuf>, settings: Option<PathBuf>, history: Option<PathBuf>, update: Option<PathBuf>) -> Self {
         let vault = profiles.as_ref().map(|p| p.with_file_name("vault"));
-        AppPaths { profiles, vault, settings, history }
+        let view_state = settings.as_ref().map(|p| p.with_file_name("view_state.json"));
+        AppPaths { profiles, vault, settings, view_state, history, update }
     }
 }
 

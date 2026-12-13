@@ -250,8 +250,11 @@ impl RongoApp {
                 }
             }
             (Origin::View(vid, ViewReq::Page), Event::Page { docs, has_more, elapsed_ms }) => {
+                // A collection's page lands in the header sort remembered for it.
+                let collection = self.view_mut(vid).and_then(|v| v.collection());
+                let remembered = collection.and_then(|(conn, ns)| self.view_state.sort(conn, &ns));
                 if let Some(v) = self.view_mut(vid) {
-                    v.on_page(r.id, docs, has_more, elapsed_ms);
+                    v.on_page_remembering(r.id, docs, has_more, elapsed_ms, remembered);
                 }
             }
             (Origin::View(vid, ViewReq::Count), Event::Count(n)) => {

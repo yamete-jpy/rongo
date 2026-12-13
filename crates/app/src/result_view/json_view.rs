@@ -8,6 +8,7 @@ use rongo_core::format::Style;
 use super::ResultView;
 use super::find::{Asked, Bar, Search, Status};
 use super::json_text::{Build, TextLines};
+use super::line_select::LineSelection;
 use crate::{highlight, theme};
 
 impl ResultView {
@@ -19,8 +20,10 @@ impl ResultView {
                 Some(Ok(text)) => {
                     self.json.lines = Some(Arc::new(text));
                     self.json.building = None;
-                    // Matches are offsets into the old text: drop them
-                    // before anything draws or scrolls with them.
+                    // The selection and the matches are places in the old
+                    // text: drop them before anything draws, copies or
+                    // scrolls with them.
+                    self.json.sel.clear();
                     if let Some(f) = &mut self.json.find {
                         f.searched = None;
                         f.running = None;
@@ -63,7 +66,7 @@ impl ResultView {
         }
         let find = self.json.find.as_ref().filter(|f| !f.matches.is_empty());
         let all = self.json.all;
-        let out = line_view(ui, area, lines, &font, row_h, all, true, |i, job| {
+        let out = line_view(ui, area, lines, &font, row_h, all, &mut self.json.sel, true, |i, job| {
             if let Some(f) = find {
                 let first = f.matches.partition_point(|m| m.0 < i);
                 let marks: Vec<_> = f.matches[first..]
@@ -130,44 +133,68 @@ impl ResultView {
 }
 
 /// Lines in a scroll area, as the JSON view and the shell's raw output show
-/// them: only the lines in view are laid out, each exactly `row_h` tall,
-/// selectable (a drag selects across lines). `all` marks every line
-/// selected, for a select-all (⌘A) the caller copies itself: lines off
-/// screen aren't laid out, so egui can't select them. `coloured` colours
-/// the lines as JavaScript; `mark` adds marks to line `i`'s job. Its inner
-/// value: the first line in view, and the bottoms of the last line drawn
-/// and of the view.
+/// them: only the lines in view are laid out, each exactly `row_h` tall.
+/// Their text is selected in `sel` (`LineSelection`: a drag, which scrolls
+/// the view on past its edges, ⇧click, a double click), which the caller
+/// copies from and clears with Esc; a press outside the view clears it
+/// here. `all` marks every line selected, for a select-all (⌘A) the caller
+/// copies itself. `coloured` colours the lines as JavaScript; `mark` adds
+/// marks to line `i`'s job. Its inner value: the first line in view, and
+/// the bottoms of the last line drawn and of the view.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn line_view(
     ui: &mut Ui,
-    area: egui::ScrollArea,
+    mut area: egui::ScrollArea,
     lines: &TextLines,
     font: &egui::FontId,
     row_h: f32,
     all: bool,
+    sel: &mut LineSelection,
     coloured: bool,
     mut mark: impl FnMut(usize, &mut egui::text::LayoutJob),
 ) -> egui::scroll_area::ScrollAreaOutput<(usize, f32, f32)> {
     // show_rows sizes rows as row_h plus this spacing, so it must be zero
     // here, not just inside, or the rows drawn fall short of the bottom.
     ui.spacing_mut().item_spacing.y = 0.0;
+    let outer = ui.available_rect_before_wrap();
+    if ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_none_or(|p| !outer.contains(p))) {
+        sel.clear();
+    }
+    // What a drag asks of the scroll area (`LineSelection::pointer`) it gets
+    // at once, a line at a time.
+    area = area.animated(false);
+    // Line `i` as it is drawn, before any mark.
+    let job = |i: usize| {
+        let line = lines.line(i);
+        // A blank line still needs a glyph to get a height.
+        let text = if line.is_empty() { " " } else { line };
+        let mut job = if coloured { highlight::layout_job(text, font.clone(), f32::INFINITY) } else { egui::text::LayoutJob::simple_singleline(text.to_owned(), font.clone(), theme::TEXT) };
+        // A fixed line height, so every row is exactly row_h even when a
+        // fallback font (Thai, emoji) is taller.
+        for s in &mut job.sections {
+            s.format.line_height = Some(row_h);
+        }
+        job
+    };
     area.show_rows(ui, row_h, lines.len(), |ui, range| {
         let top = range.start;
+        // Before the lines are drawn, so that they show where the pointer
+        // is now, not where it was a frame ago.
+        sel.pointer(ui, lines, top, row_h, |i| ui.fonts_mut(|f| f.layout_job(job(i))));
         for i in range {
-            let line = lines.line(i);
-            // A blank line still needs a glyph to get a height.
-            let text = if line.is_empty() { " " } else { line };
-            let mut job = if coloured { highlight::layout_job(text, font.clone(), f32::INFINITY) } else { egui::text::LayoutJob::simple_singleline(text.to_owned(), font.clone(), theme::TEXT) };
-            // A fixed line height, so every row is exactly row_h even when a
-            // fallback font (Thai, emoji) is taller.
-            for s in &mut job.sections {
-                s.format.line_height = Some(row_h);
-            }
+            let mut job = job(i);
+            let len = lines.line(i).len();
             if all {
-                highlight::mark(&mut job, &[(0..text.len(), theme::SELECTION)]);
+                highlight::mark(&mut job, &[(0..len.max(1), theme::SELECTION)]);
+            } else if let Some((bytes, goes_on)) = sel.in_line(i, len) {
+                // A blank line inside the selection: its one space.
+                let bytes = if len == 0 && goes_on { 0..1 } else { bytes };
+                if !bytes.is_empty() {
+                    highlight::mark(&mut job, &[(bytes, theme::SELECTION)]);
+                }
             }
             mark(i, &mut job);
-            ui.add(egui::Label::new(job).extend().selectable(true));
+            ui.add(egui::Label::new(job).extend().selectable(false));
         }
         (top, ui.min_rect().bottom(), ui.clip_rect().bottom())
     })

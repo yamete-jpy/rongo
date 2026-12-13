@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::job::Job;
 use crate::result_view::thousands;
 use crate::theme;
-use crate::update::{self, Version};
+use crate::update::{self, Checked, Version};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -115,6 +115,7 @@ const UNSAVED: &str = "Save or cancel your changes first: opening a history clos
 
 /// Why Reset… waits: resetting closes Settings.
 const UNSAVED_RESET: &str = "Save or cancel your changes first: resetting closes Settings";
+const UNSAVED_UPDATE: &str = "Save or cancel your changes first: updating closes Settings";
 
 /// A size in MB (MiB, as the history's size limit is set).
 pub fn mb(bytes: u64) -> String {
@@ -393,6 +394,17 @@ pub struct SettingsDialog {
     tz: TzChoice,
     offset_hours: i32,
     offset_minutes: i32,
+    /// Updates: as the app has them, given each frame.
+    pub updates: UpdatesLine,
+}
+
+/// What Settings → Updates shows of the app's: the running version, what
+/// Check for Updates found, and whether rongo can install it itself.
+#[derive(Clone, Default)]
+pub struct UpdatesLine {
+    pub running: Option<Version>,
+    pub checked: Option<Checked>,
+    pub can_update: bool,
 }
 
 pub enum SettingsAction {
@@ -408,6 +420,12 @@ pub enum SettingsAction {
     ChangeMasterPassword,
     /// Reset…: asks first; then Settings closes and Set follows.
     ResetVault,
+    /// Check for Updates: ask GitHub now.
+    CheckForUpdates,
+    /// Update and Restart, to this version (Settings closes).
+    UpdateAndRestart(Version),
+    /// Open Download Page of this version, where rongo can't update itself.
+    OpenDownloadPage(Version),
 }
 
 /// Rows the history list shows before it scrolls.
@@ -420,7 +438,7 @@ impl SettingsDialog {
             DisplayTz::Local => (TzChoice::Local, 420),
             DisplayTz::Offset(m) => (TzChoice::Offset, m),
         };
-        Self { current: current.clone(), draft: current.clone(), tz, offset_hours: minutes / 60, offset_minutes: (minutes % 60).abs() }
+        Self { current: current.clone(), draft: current.clone(), tz, offset_hours: minutes / 60, offset_minutes: (minutes % 60).abs(), updates: UpdatesLine::default() }
     }
 
     /// The settings as the dialog has them now.
@@ -433,6 +451,12 @@ impl SettingsDialog {
     /// Something was changed and not saved yet.
     pub fn unsaved(&self) -> bool {
         self.edited() != self.current
+    }
+
+    /// Tests: the settings as edited, to change one.
+    #[cfg(test)]
+    pub fn draft_mut(&mut self) -> &mut Settings {
+        &mut self.draft
     }
 
     fn timezone(&self) -> DisplayTz {
@@ -514,10 +538,60 @@ impl SettingsDialog {
         ui.add_space(10.0);
         ui.label(RichText::new("Updates").strong());
         ui.checkbox(&mut self.draft.check_updates, UPDATE_SWITCH);
-        ui.weak("Each time it starts, rongo asks GitHub for its latest release, sending only its own version, and says when a newer one is out. It never downloads or installs anything itself.");
+        ui.weak("Each time it starts, rongo asks GitHub for its latest release, sending only its own version, and says when a newer one is out. It downloads and installs a new version only when you press Update and Restart.");
+        ui.add_space(4.0);
+        self.updates_ui(ui, action);
         // Last: seldom used, and Reset… is the most drastic thing here.
         ui.add_space(10.0);
         self.master_password_ui(ui, action);
+    }
+
+    /// The running version with Check for Updates, and what it found on the
+    /// line under it: Update and Restart (which closes Settings, so it waits
+    /// for unsaved changes, as Reset… does), or Open Download Page where
+    /// rongo can't update itself.
+    fn updates_ui(&self, ui: &mut Ui, action: &mut Option<SettingsAction>) {
+        let line = &self.updates;
+        ui.horizontal_wrapped(|ui| {
+            if let Some(v) = line.running {
+                ui.label(format!("rongo {v}"));
+            }
+            let checking = matches!(line.checked, Some(Checked::Checking));
+            if ui.add_enabled(!checking, egui::Button::new("Check for Updates")).on_hover_text("Ask GitHub for the latest release now").clicked() {
+                *action = Some(SettingsAction::CheckForUpdates);
+            }
+        });
+        match &line.checked {
+            None => {}
+            Some(Checked::Checking) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.weak(update::CHECKING);
+                });
+            }
+            Some(Checked::Latest) => {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(icon::CHECK).color(theme::OK));
+                    ui.label(update::LATEST);
+                });
+            }
+            Some(Checked::Available(v)) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(update::available(*v)).strong());
+                    if line.can_update {
+                        let unsaved = self.unsaved();
+                        let b = ui.add_enabled(!unsaved, theme::primary_button("Update and Restart", false));
+                        let b = if unsaved { b.on_disabled_hover_text(UNSAVED_UPDATE) } else { b.on_hover_text("Close Settings, download it, check its signature, install it and open rongo again") };
+                        if b.clicked() {
+                            *action = Some(SettingsAction::UpdateAndRestart(*v));
+                        }
+                    } else if ui.button("Open Download Page").on_hover_text("Download and install it yourself").clicked() {
+                        *action = Some(SettingsAction::OpenDownloadPage(*v));
+                    }
+                });
+            }
+            Some(Checked::Failed(why)) => _ = ui.colored_label(theme::ERROR, update::couldnt_check(why)),
+        }
     }
 
     /// Master password: Change Master Password… and Reset…, which closes

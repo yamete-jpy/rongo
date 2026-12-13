@@ -9,7 +9,7 @@ use rongo_shell::{ResultItem, ShellError, ShellEvent, ShellHandle};
 
 use crate::editor::{CodeEditor, RunRequest};
 use crate::net::{Net, Origin};
-use crate::result_view::{ResultView, Source, TextLines, ViewAction, line_view};
+use crate::result_view::{LineSelection, ResultView, Source, TextLines, ViewAction, line_view};
 use crate::shortcut;
 use crate::sidebar::{self, OpenConn};
 use crate::theme;
@@ -93,7 +93,9 @@ impl CollectionTab {
         }
     }
 
-    fn run(&mut self) {
+    /// Runs the query bar's query. `true`: its Sort is another than before,
+    /// which takes the place of the collection's header sort.
+    fn run(&mut self) -> bool {
         let parse = |label: &str, text: &str| rongo_shell::parse_document(text).map_err(|e| format!("{label}: {}", e.message));
         let result = (|| {
             let filter = parse("Query", &self.filter)?;
@@ -115,9 +117,12 @@ impl CollectionTab {
         match result {
             Ok(spec) => {
                 self.query_error = None;
-                self.view.set_spec(spec);
+                self.view.set_spec(spec)
             }
-            Err(e) => self.query_error = Some(e),
+            Err(e) => {
+                self.query_error = Some(e);
+                false
+            }
         }
     }
 
@@ -172,15 +177,17 @@ impl CollectionTab {
                 ui.colored_label(theme::ERROR, e);
             }
         });
-        if run {
-            self.run();
-        }
+        let resorted = run && self.run();
         ui.add_space(4.0);
-        let actions = self.view.ui(ui, net);
+        let mut actions = self.view.ui(ui, net);
         for (_, a) in &actions {
             if let ViewAction::SortChanged(sort) = a {
                 self.show_sort(sort);
             }
+        }
+        if resorted {
+            // The Sort field is the later choice: the app forgets the header sort.
+            actions.push((self.view.id, ViewAction::HeaderSort(None)));
         }
         actions
     }
@@ -213,6 +220,8 @@ struct RawOutput {
     lines: TextLines,
     /// ⌘A: all of it is selected, on screen or not.
     all: bool,
+    /// The text selected by the pointer, on screen or not.
+    sel: LineSelection,
 }
 
 impl RawOutput {
@@ -235,6 +244,8 @@ impl RawOutput {
             kept.push(RAW_DROPPED);
             kept.push_text(&all[cut..]);
             self.lines = kept;
+            // Its places were in the lines as they were.
+            self.sel.clear();
         }
     }
 
@@ -263,6 +274,11 @@ pub struct ShellTab {
     split: f32,
     /// Collections (db.coll) whose fields were already requested.
     requested_fields: std::collections::HashSet<String>,
+    /// The header sort given to a result that is no collection's (an
+    /// aggregation's), by its label: the result at that line starts in it
+    /// when the script runs again, while the tab is open. A find()'s is
+    /// its collection's, which the app remembers.
+    sorts: std::collections::HashMap<String, (String, i32)>,
 }
 
 impl ShellTab {
@@ -281,6 +297,7 @@ impl ShellTab {
             run_when_ready: false,
             split: 260.0,
             requested_fields: Default::default(),
+            sorts: Default::default(),
         }
     }
 
@@ -304,6 +321,18 @@ impl ShellTab {
     #[cfg(test)]
     pub fn script(&self) -> &CodeEditor {
         &self.editor
+    }
+
+    /// Tests: the script's editor, to type into.
+    #[cfg(test)]
+    pub fn script_mut(&mut self) -> &mut CodeEditor {
+        &mut self.editor
+    }
+
+    /// Whether the script holds text a restart would lose (not what rongo
+    /// put there, nor what was loaded or saved).
+    pub fn unsaved_script(&self) -> bool {
+        self.editor.unsaved()
     }
 
     /// When the running script started, if one is running.
@@ -370,26 +399,29 @@ impl ShellTab {
 
     /// The raw output: only the lines in view laid out, following the end
     /// while a script prints. With nothing focused, ⌘A selects all of it,
-    /// on screen or not, and ⌘C copies that; a click or Esc clears it.
+    /// on screen or not, and ⌘C copies that, or what the pointer selected;
+    /// a click or Esc clears it.
     fn raw_ui(&mut self, ui: &mut Ui, net: &Net, salt: u64) {
         let raw = &mut self.raw;
         if net.keys_enabled && ui.memory(|m| m.focused().is_none()) {
             if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A)) {
                 raw.all = true;
-                // A drag selection would fight it.
-                ui.ctx().with_plugin(|s: &mut egui::text_selection::LabelSelectionState| s.clear_selection());
+                raw.sel.clear();
             }
-            if raw.all && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
-                ui.ctx().copy_text(raw.lines.text().to_owned());
+            if ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)))
+                && let Some(text) = if raw.all { Some(raw.lines.text().to_owned()) } else { raw.sel.text(&raw.lines) }
+            {
+                ui.ctx().copy_text(text);
             }
-            if raw.all && ui.input(|i| i.key_pressed(Key::Escape)) {
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
                 raw.all = false;
+                raw.sel.clear();
             }
         }
         let font = theme::mono(12.5);
         let row_h = ui.fonts_mut(|f| f.row_height(&font)).round();
         let area = egui::ScrollArea::both().id_salt(("raw", salt)).auto_shrink([false, false]).stick_to_bottom(true);
-        let out = line_view(ui, area, &raw.lines, &font, row_h, raw.all, false, |_, _| {});
+        let out = line_view(ui, area, &raw.lines, &font, row_h, raw.all, &mut raw.sel, false, |_, _| {});
         if raw.all && ui.input(|i| i.pointer.any_pressed()) && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| out.inner_rect.contains(p)) {
             raw.all = false;
         }
@@ -412,7 +444,11 @@ impl ShellTab {
                         }
                         ResultItem::Docs { line, title, docs, truncated } => {
                             let label = if line > 0 { format!("{title} (line {line})") } else { title.clone() };
-                            (label, ResultView::new(id, title, Source::Static { docs, truncated }))
+                            let mut view = ResultView::new(id, title, Source::Static { docs, truncated });
+                            if let Some((path, dir)) = self.sorts.get(&label) {
+                                view.start_sorted(path.clone(), *dir);
+                            }
+                            (label, view)
                         }
                     };
                     self.results.push(ShellResult { label, view, pinned: false });
@@ -637,7 +673,18 @@ impl ShellTab {
             // select-all) for the pointer over its `max_rect`, which would
             // otherwise be the whole tab, the script and its find bar too.
             let area = ui.available_rect_before_wrap();
-            ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| self.results[idx].view.ui(ui, net)).inner
+            let actions = ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| self.results[idx].view.ui(ui, net)).inner;
+            let result = &self.results[idx];
+            if result.view.collection().is_none() {
+                for (_, a) in &actions {
+                    match a {
+                        ViewAction::HeaderSort(Some(sort)) => drop(self.sorts.insert(result.label.clone(), sort.clone())),
+                        ViewAction::HeaderSort(None) => drop(self.sorts.remove(&result.label)),
+                        _ => {}
+                    }
+                }
+            }
+            actions
         }
     }
 }
@@ -687,6 +734,12 @@ mod tests {
     /// One frame of a shell tab, 1200×800: the texts drawn, and what was
     /// copied.
     fn shell_frame(ctx: &egui::Context, tab: &mut ShellTab, events: Vec<egui::Event>) -> (Vec<Arc<egui::Galley>>, Option<String>) {
+        let (drawn, copied) = shell_frame_at(ctx, tab, events);
+        (drawn.into_iter().map(|(g, _)| g).collect(), copied)
+    }
+
+    /// `shell_frame`, with where each text is drawn.
+    fn shell_frame_at(ctx: &egui::Context, tab: &mut ShellTab, events: Vec<egui::Event>) -> (Vec<(Arc<egui::Galley>, egui::Rect)>, Option<String>) {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let core = rongo_core::CoreHandle::start(rt.handle().clone(), Arc::new(|| {}));
         let (mut pending, mut next_view) = (HashMap::new(), 0);
@@ -697,9 +750,9 @@ mod tests {
             tab.ui(ui, &mut net, None, || None, &waker);
         });
         out.textures_delta.clear();
-        let galleys = out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.clone()) } else { None }).collect();
+        let drawn = out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some((t.galley.clone(), t.galley.rect.translate(t.pos.to_vec2()))) } else { None }).collect();
         let copied = out.platform_output.commands.into_iter().find_map(|c| if let egui::OutputCommand::CopyText(t) = c { Some(t) } else { None });
-        (galleys, copied)
+        (drawn, copied)
     }
 
     /// 20,000 printed lines: a frame lays out only those in view, each on
@@ -743,6 +796,69 @@ mod tests {
         let (_, copied) = shell_frame(&ctx, &mut tab, vec![egui::Event::Copy]);
         assert_ne!(copied.as_deref(), Some(printed.join("\n").as_str()), "a click cleared it");
     }
+
+    /// A drag selects the raw output's text and ⌘C copies it: past the top
+    /// of what is in view too (the view scrolls back up, though it follows
+    /// the end while a script prints), blank lines blank. Esc drops it.
+    #[test]
+    fn a_drag_selects_raw_output_past_what_is_in_view() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let mut tab = ShellTab::new(ConnId(uuid::Uuid::nil()), "test".into(), 7, "print(1)".into());
+        for i in 0..300 {
+            tab.append_raw(&format!("printed line {i}"));
+            if i % 10 == 9 {
+                tab.append_raw("");
+            }
+        }
+        shell_frame(&ctx, &mut tab, vec![]);
+        // Where "printed line `i`" is drawn now, if it is.
+        let line = |ctx: &egui::Context, tab: &mut ShellTab, i: usize| shell_frame_at(ctx, tab, vec![]).0.into_iter().find(|(g, _)| g.text() == format!("printed line {i}")).map(|(_, r)| r);
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let from = line(&ctx, &mut tab, 295).expect("the end is in view");
+        let from = egui::pos2(from.left() + 1.0, from.center().y);
+        assert!(line(&ctx, &mut tab, 200).is_none(), "line 200 is not in view yet");
+        shell_frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(from)]);
+        shell_frame(&ctx, &mut tab, vec![button(from, true)]);
+        // Held over the script, above the output.
+        shell_frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(egui::pos2(from.x, 20.0))]);
+        let mut frames = 0;
+        while line(&ctx, &mut tab, 200).is_none() {
+            frames += 1;
+            assert!(frames < 2_000, "the output scrolls back up to line 200");
+        }
+        shell_frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(egui::pos2(from.x, from.y - 40.0))]);
+        let to = line(&ctx, &mut tab, 205).expect("line 205 is in view");
+        let to = egui::pos2(to.left() + 1.0, to.center().y);
+        shell_frame(&ctx, &mut tab, vec![egui::Event::PointerMoved(to)]);
+        shell_frame(&ctx, &mut tab, vec![button(to, false)]);
+        let (_, copied) = shell_frame(&ctx, &mut tab, vec![egui::Event::Copy]);
+        let text = tab.raw.lines.text();
+        let wanted = &text[text.find("printed line 205").unwrap()..text.find("printed line 295").unwrap()];
+        assert!(wanted.contains("printed line 209\n\nprinted line 210"), "with blank lines in it");
+        assert_eq!(copied.as_deref(), Some(wanted));
+        let esc = egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        shell_frame(&ctx, &mut tab, vec![esc]);
+        assert_eq!(shell_frame(&ctx, &mut tab, vec![egui::Event::Copy]).1, None, "Esc dropped it");
+    }
+
+    /// The selection is places in the lines kept: when a long output drops
+    /// its beginning they are no longer those lines, and it goes.
+    #[test]
+    fn output_that_drops_its_beginning_drops_the_selection() {
+        use crate::result_view::Place;
+        let mut tab = ShellTab::new(ConnId(uuid::Uuid::nil()), "test".into(), 7, "print(1)".into());
+        tab.append_raw("one\ntwo\nthree");
+        tab.raw.sel = LineSelection::between(Place { line: 0, byte: 1 }, Place { line: 2, byte: 2 });
+        tab.append_raw("four");
+        assert_eq!(tab.raw.sel.text(&tab.raw.lines).as_deref(), Some("ne\ntwo\nth"), "printing more keeps it");
+        tab.append_raw(&"x".repeat(RAW_MAX + 1));
+        assert!(tab.raw.sel.is_empty(), "the beginning dropped");
+        tab.raw.sel = LineSelection::between(Place { line: 0, byte: 0 }, Place { line: 0, byte: 3 });
+        tab.raw.clear();
+        assert!(tab.raw.sel.is_empty(), "cleared");
+    }
+
     /// Frame after frame with no input, the editor/results split must not move.
     /// (It used to creep by a pixel per frame.)
     #[test]

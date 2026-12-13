@@ -426,6 +426,10 @@ impl ResultView {
     fn apply_table_input(&mut self, ui: &Ui, net: &mut Net, rows: &Rows, frame: TableFrame, actions: &mut Vec<ViewAction>) {
         let TableFrame { modifiers, depth, background, clicked, double, header_click, header_rects, drag_started, drag_stopped, mut row_drag_start, row_spans, body_view, after, .. } = frame;
         if let Some((path, dir)) = header_click {
+            // At the top level it is the user's order for this collection.
+            if self.drill.is_empty() {
+                actions.push(ViewAction::HeaderSort(dir.map(|dir| (path.clone(), dir))));
+            }
             self.sort_by(path, dir);
         }
         // Remember widths (by name) so a moved column keeps its own.

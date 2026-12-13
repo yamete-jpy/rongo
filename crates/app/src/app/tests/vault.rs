@@ -353,6 +353,10 @@ fn change_master_password_keeps_secrets_and_history() {
     h.state_mut().open_settings();
     // Measured, the history list is drawn above the button: clicked once it stays put.
     harness_until(&mut h, "the history is measured", |a| a.history_files.idle() && a.history_files.scan().is_some());
+    // Settings is taller than this window's room for it: scroll down, as a person would.
+    h.get_by_label("Check for Updates").hover();
+    h.event(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -2_000.0), phase: egui::TouchPhase::Move, modifiers: egui::Modifiers::NONE });
+    h.run_steps(2);
     h.get_by_label("Change Master Password…").click();
     h.run_steps(3);
     assert_eq!(h.query_all_by_role(Role::PasswordInput).count(), 3, "current, new, and new again");

@@ -24,6 +24,7 @@ use super::status::OpKey;
 use super::vault::DELETE_ALL_HISTORY;
 use support::*;
 
+mod header_sort;
 mod history;
 mod history_tab;
 mod indexes;

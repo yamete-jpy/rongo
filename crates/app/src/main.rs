@@ -31,6 +31,7 @@ mod undo;
 mod unlock;
 mod update;
 mod vault_ui;
+mod view_state;
 
 const RELEASE_ICON_RGBA: &[u8] = include_bytes!("../../../assets/icon-256.rgba");
 const DEV_ICON_RGBA: &[u8] = include_bytes!("../../../assets/icon-dev-256.rgba");
@@ -219,6 +220,25 @@ mod tests {
             let set = text.find("\nexport RONGO_RELEASE=1\n").unwrap_or_else(|| panic!("{name} sets RONGO_RELEASE"));
             let build = text.find("\ncargo build").unwrap_or_else(|| panic!("{name} builds"));
             assert!(set < build, "{name} sets RONGO_RELEASE before it builds");
+        }
+    }
+
+    /// The release script asks for a key rongo trusts before it builds
+    /// anything, then signs both release files and checks each signature as
+    /// rongo will, and lists the four files to upload.
+    #[test]
+    fn the_release_script_signs_what_it_builds() {
+        let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/release.sh")).unwrap();
+        let at = |what: &str| text.find(what).unwrap_or_else(|| panic!("release.sh has {what:?}"));
+        let check = at("\ncargo run -q -p rongo-sign -- check\n");
+        let (dmg, setup) = (at("./scripts/make-dmg.sh"), at("./scripts/bundle-windows.sh"));
+        assert!(check < dmg && check < setup, "the key is checked before anything is built");
+        for step in ["rongo-sign -- sign \"$f\"", "rongo-sign -- verify \"$f\""] {
+            assert!(at(step) > setup, "{step} after the build");
+        }
+        assert!(at("for f in \"$dmg\" \"$setup\"; do") > setup);
+        for file in ["echo \"$dmg.sig\"", "echo \"$setup.sig\""] {
+            at(file);
         }
     }
 }

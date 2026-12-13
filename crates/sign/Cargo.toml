@@ -1,0 +1,16 @@
+[package]
+name = "rongo-sign"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+# Signs release files for the in-app update. Never put into the app bundle or
+# the installer: the scripts build only `-p rongo`.
+
+[lints]
+workspace = true
+
+[dependencies]
+rongo-core.workspace = true
+directories = "6"

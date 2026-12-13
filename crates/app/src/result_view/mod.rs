@@ -7,6 +7,7 @@ pub(crate) mod find;
 mod json_text;
 mod json_view;
 mod keys;
+mod line_select;
 mod menus;
 mod sort;
 mod table;
@@ -30,6 +31,9 @@ use find::Find;
 use json_text::Build;
 pub(crate) use json_text::TextLines;
 pub(crate) use json_view::line_view;
+pub(crate) use line_select::LineSelection;
+#[cfg(test)]
+pub(crate) use line_select::Place;
 pub use menus::LOCKED;
 use sort::{LocalSort, SortKey, SortKeys, lookup, lookup_raw, page_order, sort_keys, sort_order};
 use table::{RowDrag, Window};
@@ -89,6 +93,12 @@ pub enum ViewAction {
     Export { conn: ConnId, spec: FindSpec },
     /// The view re-ran its query sorted, from a column menu.
     SortChanged(Document),
+    /// The header sort the user chose at the top level of a result (a
+    /// header click, or the column menu's Sort Ascending/Descending where
+    /// that sorts the rows in hand), its field and direction; `None` when
+    /// there is none any more (the third click, Sort Collection, a changed
+    /// Sort field). The app remembers it for the view's collection.
+    HeaderSort(Option<(String, i32)>),
 }
 
 const PAGE_SIZES: [i64; 6] = [20, 50, 100, 200, 500, 1000];
@@ -198,6 +208,8 @@ struct JsonState {
     find: Option<Find>,
     /// ⌘A in the JSON view: all of its text is selected, on screen or not.
     all: bool,
+    /// The text selected in the JSON view by the pointer, on screen or not.
+    sel: LineSelection,
     /// First JSON line in view last frame, where a new search starts.
     top: usize,
     /// Bottom of the last JSON line drawn and of the visible area, last frame.
@@ -278,9 +290,14 @@ impl ResultView {
         }
     }
 
-    /// Replace the query and start again from the first page.
-    pub fn set_spec(&mut self, spec: FindSpec) {
+    /// Replace the query and start again from the first page. Returns
+    /// whether the query's sort changed: only then does the header sort
+    /// give way (the user has just chosen another order); through any other
+    /// Run it stays.
+    pub fn set_spec(&mut self, spec: FindSpec) -> bool {
+        let mut sort_changed = false;
         if let Source::Find { spec: s, .. } = &mut self.source {
+            sort_changed = s.sort != spec.sort;
             *s = spec;
         }
         self.paging.offset = 0;
@@ -288,10 +305,12 @@ impl ResultView {
         // A count still running was for the old query.
         self.paging.counting = None;
         self.paging.pending_last = false;
-        // A new query shows in its own order.
-        self.local_sort = None;
+        if sort_changed {
+            self.local_sort = None;
+        }
         self.set_drill(Vec::new());
         self.refresh();
+        sort_changed
     }
 
     /// After a write known to touch only the document with this `_id` (the
@@ -332,6 +351,7 @@ impl ResultView {
         self.json.lines = None;
         self.json.building = None;
         self.json.all = false;
+        self.json.sel.clear();
         self.tree_heights.clear();
         self.rows_gen += 1;
     }
@@ -544,6 +564,37 @@ impl ResultView {
         let req = net.send(Origin::View(self.id, ViewReq::RefreshDoc(id.clone())), Some(*conn), Command::Find(one));
         self.refreshing.retain(|(_, i)| *i != id);
         self.refreshing.push((req, id));
+    }
+
+    /// The collection a find view shows, on its connection: what a header
+    /// sort is remembered for.
+    pub fn collection(&self) -> Option<(ConnId, Namespace)> {
+        self.source_ns().map(|(conn, ns)| (conn, ns.clone()))
+    }
+
+    /// IntelliShell: a result that is no collection's (an aggregation's)
+    /// starts in the header sort the result at its line was given in the
+    /// last run, if it has that field at all (the script may be another now).
+    pub fn start_sorted(&mut self, path: String, dir: i32) {
+        if let Source::Static { docs, .. } = &self.source
+            && docs.iter().any(|d| lookup(d, &path).is_some())
+        {
+            self.sort_by(path, Some(dir));
+        }
+    }
+
+    /// `on_page` for a view of a collection: `remembered` is the header
+    /// sort remembered for that collection (`collection`), which the page
+    /// lands in whatever this view's own was, since another tab or the
+    /// shell may have changed it. Not inside a drill, where a header sort
+    /// is the view's own.
+    pub fn on_page_remembering(&mut self, req: RequestId, docs: Vec<RawDocumentBuf>, has_more: bool, elapsed_ms: u64, remembered: Option<(String, i32)>) {
+        let own = self.local_sort.as_ref().map(|s| (s.path.as_str(), s.dir));
+        if self.paging.loading == Some(req) && self.drill.is_empty() && own != remembered.as_ref().map(|(path, dir)| (path.as_str(), *dir)) {
+            // Its order is worked out as the page lands (`on_page`).
+            self.local_sort = remembered.map(|(path, dir)| LocalSort { path, dir, order: Arc::from([]) });
+        }
+        self.on_page(req, docs, has_more, elapsed_ms);
     }
 
     pub fn on_page(&mut self, req: RequestId, docs: Vec<RawDocumentBuf>, has_more: bool, elapsed_ms: u64) {
@@ -908,10 +959,11 @@ impl ResultView {
                 }
             } else {
                 // The JSON text stays while the rows do (coming back to the
-                // JSON view shows it at once); its find bar and select-all go.
+                // JSON view shows it at once); its find bar and selection go.
                 if self.mode != Mode::Json {
                     self.json.find = None;
                     self.json.all = false;
+                    self.json.sel.clear();
                 }
                 match self.mode {
                     Mode::Table => self.table(ui, net, &mut actions),
@@ -1040,6 +1092,8 @@ impl ResultView {
         let Source::Find { spec, .. } = &mut self.source else { return };
         spec.sort = Some(doc! { path: dir });
         actions.push(ViewAction::SortChanged(spec.sort.clone().unwrap_or_default()));
+        // The server's order takes the header sort's place, for good.
+        actions.push(ViewAction::HeaderSort(None));
         self.local_sort = None;
         self.paging.offset = 0;
         self.refresh();

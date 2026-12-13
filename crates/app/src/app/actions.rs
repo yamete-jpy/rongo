@@ -227,6 +227,26 @@ impl RongoApp {
             }
             ViewAction::Export { conn, spec } => self.tool = Some(ToolDialog::export(conn, spec, true)),
             ViewAction::SortChanged(_) => {}
+            ViewAction::HeaderSort(sort) => self.remember_sort(view, sort),
+        }
+    }
+
+    /// A collection's header sort changed in view `view` (`None`: it has
+    /// none now): remembered for the collection, and saved if its
+    /// connection is a saved one. A result that is no collection's (an
+    /// aggregation's in IntelliShell) is its tab's own business.
+    fn remember_sort(&mut self, view: u64, sort: Option<(String, i32)>) {
+        let Some((conn, ns)) = self.view_mut(view).and_then(|v| v.collection()) else { return };
+        let saved = self.store.as_ref().is_some_and(|s| s.get(conn.0).is_some());
+        let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        match self.view_state.set_sort(conn, &ns, sort, saved, now_ms) {
+            Ok(()) => self.view_state_unsaved = false,
+            // Said once, not at every click, until a sort is saved again.
+            Err(_) if self.view_state_unsaved => {}
+            Err(why) => {
+                self.view_state_unsaved = true;
+                self.toast(format!("The sort stays while rongo is open, but could not be saved for next time: {why}"), true);
+            }
         }
     }
 

@@ -18,6 +18,7 @@ mod restore;
 mod testkit;
 pub mod transfer;
 pub mod tunnel;
+pub mod update_sig;
 mod uri;
 pub mod vault;
 

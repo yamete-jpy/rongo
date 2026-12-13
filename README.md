@@ -55,7 +55,9 @@ To try rongo without a server, start it with a demo database: `/Applications/ron
 
 ## Update
 
-rongo checks for a new release each time it starts and shows a banner with the command to run.
+rongo checks for a new release each time it starts. When there is one, a banner under the toolbar offers **Update and Restart**: rongo downloads the new version, checks that it carries its developer's signature, waits until nothing is running, installs it and opens again. If an IntelliShell tab holds a script that isn't saved to a file, the banner asks first (**Restart Now**). **Settings → Check for Updates** checks at once. Your connections, settings and history stay. On macOS the new version opens straight away: no Open Anyway and no `xattr`.
+
+rongo 0.1.10 and older can't update themselves: update those once by hand.
 
 **macOS**:
 
@@ -64,9 +66,11 @@ brew update && brew upgrade --cask rongo
 xattr -dr com.apple.quarantine /Applications/rongo.app
 ```
 
-Run `brew update` first: without it, `brew upgrade` may not see the new release yet. macOS blocks the first launch after every update too, hence the second line (or press **Open Anyway** again).
+Run `brew update` first: without it, `brew upgrade` may not see the new release yet. macOS blocks the first launch after an update by hand too, hence the second line (or press **Open Anyway** again).
 
 **Windows**: press **Open Download Page** in the banner (or open [Releases](https://github.com/yamete-jpy/rongo/releases)), download the new installer and run it. It installs over the old version and keeps your connections and settings; close rongo first.
+
+Where rongo can't replace itself (on macOS, started straight from the disk image or kept in a folder you can't write; on Windows, a rongo.exe other than the one the installer put in place), the banner offers **Open Download Page** instead.
 
 ## Uninstall
 
@@ -77,7 +81,7 @@ brew uninstall --cask rongo          # keeps your connections, settings and hist
 brew uninstall --zap --cask rongo    # also deletes them
 ```
 
-`--zap` deletes `~/Library/Application Support/dev.rongo.rongo` (connections, settings, the password vault and Collection History) and `~/Library/Application Support/rongo` (the window's size and position).
+`--zap` deletes `~/Library/Application Support/dev.rongo.rongo` (connections, settings, the password vault and Collection History), `~/Library/Application Support/rongo` (the window's size and position) and `~/Library/Caches/dev.rongo.rongo` (an update's download).
 
 **Windows**: Windows Settings → Apps → rongo → Uninstall. Tick **Remove my data** to also delete your connections, settings, vault and Collection History.
 
@@ -111,7 +115,9 @@ rongo จะให้ตั้ง **master password** ไว้ล็อกท�
 
 ### อัปเดต
 
-rongo เช็คเวอร์ชันใหม่ทุกครั้งที่เปิดแอป ถ้ามีจะขึ้นแถบแจ้งพร้อมคำสั่ง (มีปุ่ม Copy)
+rongo เช็คเวอร์ชันใหม่ทุกครั้งที่เปิดแอป ถ้ามีจะขึ้นแถบแจ้งใต้แถบเครื่องมือ กด **Update and Restart** แล้ว rongo จะดาวน์โหลด ตรวจลายเซ็นของผู้พัฒนา รอให้งานที่ทำอยู่เสร็จ ติดตั้ง แล้วเปิดใหม่ให้เอง ถ้ามีสคริปต์ใน IntelliShell ที่ยังไม่ได้บันทึกเป็นไฟล์ แถบจะถามก่อน (ปุ่ม **Restart Now**) กด **Check for Updates** ใน Settings เพื่อเช็คทันทีก็ได้ connection การตั้งค่า และประวัติยังอยู่ครบ บน Mac เวอร์ชันใหม่เปิดได้เลย ไม่ต้องกด Open Anyway หรือรัน `xattr`
+
+เวอร์ชัน 0.1.10 หรือเก่ากว่าอัปเดตตัวเองไม่ได้ ต้องอัปเดตเองครั้งเดียว
 
 Mac:
 
@@ -120,9 +126,11 @@ brew update && brew upgrade --cask rongo
 xattr -dr com.apple.quarantine /Applications/rongo.app
 ```
 
-ต้อง `brew update` ก่อน ไม่งั้น brew อาจยังไม่เห็นเวอร์ชันใหม่ และหลังอัปเดตทุกครั้ง macOS จะบล็อกการเปิดอีก เลยต้องรันบรรทัดที่สอง (หรือกด Open Anyway)
+ต้อง `brew update` ก่อน ไม่งั้น brew อาจยังไม่เห็นเวอร์ชันใหม่ และหลังอัปเดตเอง macOS จะบล็อกการเปิดอีก เลยต้องรันบรรทัดที่สอง (หรือกด Open Anyway)
 
 Windows: กด **Open Download Page** ในแถบแจ้ง โหลดตัวติดตั้งใหม่แล้วเปิดทับของเดิมได้เลย connection และการตั้งค่ายังอยู่ ปิด rongo ก่อนติดตั้ง
+
+ถ้า rongo แทนที่ตัวเองไม่ได้ (Mac: เปิดจากในไฟล์ .dmg ตรงๆ หรืออยู่ในโฟลเดอร์ที่เขียนไม่ได้ / Windows: ไม่ใช่ rongo.exe ที่ตัวติดตั้งวางไว้) แถบแจ้งจะมีปุ่ม **Open Download Page** แทน
 
 ### ถอนการติดตั้ง
 

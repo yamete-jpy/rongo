@@ -231,6 +231,9 @@ impl RongoApp {
                 self.lock_again();
             }
         }
+        // Its collections' header sorts go with it. A file that can't be
+        // written keeps them, for no one: a connection's id is never used again.
+        let _ = self.view_state.forget_conn(ConnId(id));
         // Starts once nothing of that profile is being recorded (`poll_history_files`).
         if history {
             self.history_files.queue("Deleting a deleted connection's Collection History…", Some(id), None, move |s| s.delete_profile(id));

@@ -258,7 +258,15 @@ impl ResultView {
             if item.clicked()
                 && let Some(p) = sort_path.clone()
             {
-                if query { self.sort_query(p, dir, actions) } else { self.sort_by(p, Some(dir)) }
+                if query {
+                    self.sort_query(p, dir, actions);
+                } else {
+                    // The same choice as a header click, made another way.
+                    if self.drill.is_empty() {
+                        actions.push(ViewAction::HeaderSort(Some((p.clone(), dir))));
+                    }
+                    self.sort_by(p, Some(dir));
+                }
                 ui.close();
             }
         }

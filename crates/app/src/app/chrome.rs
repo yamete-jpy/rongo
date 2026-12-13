@@ -332,6 +332,7 @@ impl RongoApp {
         if let Some(mut dialog) = self.settings_dialog.take() {
             self.refresh_names();
             let in_use: Vec<(uuid::Uuid, &Namespace)> = self.requests.in_use().collect();
+            dialog.updates = crate::settings::UpdatesLine { running: crate::update::Version::running(), checked: self.update.checked.clone(), can_update: self.update.hooks.updater.is_some() };
             let action = dialog.show(ctx, &HistoryView { files: &self.history_files, names: &self.names, in_use: &in_use });
             self.settings_dialog = Some(dialog);
             if let Some(a) = action {

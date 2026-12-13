@@ -26,6 +26,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 chacha20poly1305 = "0.10"
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 ring = "0.17"
+# The signature on a release file (`update_sig`): one line of base64.
+base64 = "0.22"
 # Free space on a volume, on every OS (`fsx::free_space`).
 fs4 = "1.1"
 

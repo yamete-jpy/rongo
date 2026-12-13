@@ -94,18 +94,176 @@ fn header_click_sorts() {
     let mut actions = Vec::new();
     v.sort_query("name".into(), 1, &mut actions);
     assert_eq!(query_sort(&v), Some(doc! { "name": 1 }));
-    assert!(matches!(&actions[..], [ViewAction::SortChanged(s)] if *s == doc! { "name": 1 }), "the Sort field shows it");
+    assert!(matches!(&actions[..], [ViewAction::SortChanged(s), ViewAction::HeaderSort(None)] if *s == doc! { "name": 1 }), "the Sort field shows it, and the header sort is forgotten");
     assert!(v.paging.needs_fetch && v.local_sort.is_none(), "the query is re-run, in the server's order");
 
-    // A new query starts in its own order.
-    let mut v = find_view(page(&["b", "a"]));
-    click_header(&mut v);
-    v.set_spec(FindSpec::all(Namespace::new("d", "c"), 50));
-    assert!(v.local_sort.is_none());
+}
+
+/// A page of documents `{ _id, name }`, as the server sends one.
+fn names_page(names: &[&str]) -> Vec<RawDocumentBuf> {
+    names.iter().enumerate().map(|(i, n)| RawDocumentBuf::try_from(&doc! { "_id": i as i32, "name": *n, "meta": { "rank": (names.len() - i) as i32 } }).unwrap()).collect()
+}
+
+/// A click on the header `header`, which must be drawn: the header sorts it reported.
+fn click_header(h: &mut Harness, v: &mut ResultView, header: &str) -> Vec<Option<(String, i32)>> {
+    let (_, texts) = h.frame(v, vec![]);
+    let at = texts.iter().find(|(t, _)| t == header).unwrap_or_else(|| panic!("the header {header} is drawn")).1;
+    h.click(v, at).into_iter().filter_map(|(_, a)| if let ViewAction::HeaderSort(sort) = a { Some(sort) } else { None }).collect()
+}
+
+/// The page lands that the view is waiting for (as `find_view`'s first did).
+fn next_page(v: &mut ResultView, req: RequestId, names: &[&str]) {
     v.paging.needs_fetch = false;
-    v.paging.loading = Some(10);
-    v.on_page(10, page(&["b", "a"]), false, 1);
-    assert_eq!(names(&v), vec![s("b"), s("a")], "the new query's page is shown as it came");
+    v.paging.loading = Some(req);
+    v.on_page(req, names_page(names), false, 1);
+}
+
+/// A header sort is the user's choice for that collection, which the app
+/// remembers: each click at the top level of a result says what it is now
+/// (nothing, at the third). A sort inside a drill is not one, and the
+/// column menu's Sort Collection takes its place.
+#[test]
+fn a_header_click_is_reported_for_the_app_to_remember() {
+    let mut h = Harness::new();
+    let mut v = find_view(names_page(&["b", "c", "a"]));
+    h.frame(&mut v, vec![]);
+    assert_eq!(click_header(&mut h, &mut v, "name"), vec![Some(("name".to_string(), 1))]);
+    assert_eq!(click_header(&mut h, &mut v, "name"), vec![Some(("name".to_string(), -1))]);
+    assert_eq!(click_header(&mut h, &mut v, "name"), vec![None], "the third click: no sort");
+    assert_eq!(row_names(&v), ["b", "c", "a"]);
+
+    // Stepped into `meta`: its header sorts the rows, and says nothing.
+    assert!(v.step_into(0, "meta", false));
+    h.frame(&mut v, vec![]);
+    assert_eq!(click_header(&mut h, &mut v, "rank"), vec![], "a sort inside a drill is not remembered");
+    assert_eq!(row_names(&v), ["a", "c", "b"], "though it sorts: by meta.rank");
+
+    // Sort Collection: the server's order from now on.
+    let mut v = find_view(names_page(&["b", "c", "a"]));
+    let mut actions = Vec::new();
+    v.sort_query("name".into(), 1, &mut actions);
+    assert!(matches!(&actions[..], [ViewAction::SortChanged(_), ViewAction::HeaderSort(None)]), "the header sort is forgotten");
+}
+
+/// Run keeps the header sort: the same query again, or another filter.
+/// Only a changed Sort gives the rows their own order back.
+#[test]
+fn a_header_sort_stays_through_run() {
+    let mut h = Harness::new();
+    let ns = Namespace::new("d", "c");
+    let mut v = find_view(names_page(&["b", "a"]));
+    h.frame(&mut v, vec![]);
+    click_header(&mut h, &mut v, "name");
+    assert_eq!(row_names(&v), ["a", "b"]);
+    assert!(!v.set_spec(FindSpec::all(ns.clone(), 50)), "the same query: its sort did not change");
+    next_page(&mut v, 10, &["d", "c"]);
+    assert_eq!(row_names(&v), ["c", "d"], "the page lands sorted by the header");
+    assert!(!v.set_spec(FindSpec { filter: doc! { "x": 1 }, ..FindSpec::all(ns.clone(), 50) }), "another filter");
+    next_page(&mut v, 11, &["f", "e"]);
+    assert_eq!(row_names(&v), ["e", "f"]);
+
+    assert!(v.set_spec(FindSpec { sort: Some(doc! { "name": -1 }), ..FindSpec::all(ns.clone(), 50) }), "a Sort where there was none");
+    assert!(v.local_sort.is_none());
+    next_page(&mut v, 12, &["h", "g", "i"]);
+    assert_eq!(row_names(&v), ["h", "g", "i"], "the query's page is shown as it came");
+    assert!(!v.set_spec(FindSpec { sort: Some(doc! { "name": -1 }), filter: doc! { "x": 1 }, ..FindSpec::all(ns.clone(), 50) }), "the same Sort again");
+    assert!(v.set_spec(FindSpec::all(ns, 50)), "the Sort taken away");
+}
+
+/// A collection's remembered header sort comes with each page (the app
+/// hands it over): the page lands in that order, whatever the view's own
+/// sort was, since another tab on the collection may have changed it.
+#[test]
+fn a_page_lands_in_the_remembered_order() {
+    let by = |field: &str, dir: i32| Some((field.to_string(), dir));
+    let land = |v: &mut ResultView, req: RequestId, names: &[&str], remembered: Option<(String, i32)>| {
+        v.paging.needs_fetch = false;
+        v.paging.loading = Some(req);
+        v.on_page_remembering(req, names_page(names), false, 1, remembered);
+    };
+    let mut v = find_view(names_page(&["b", "c", "a"]));
+    assert_eq!(v.collection(), Some((ConnId(uuid::Uuid::nil()), Namespace::new("d", "c"))));
+    land(&mut v, 8, &["z", "x", "y"], by("name", 1));
+    assert_eq!(row_names(&v), ["x", "y", "z"]);
+    assert_eq!(v.sorted_by("name"), Some(1), "the header shows it");
+    land(&mut v, 9, &["z", "x", "y"], by("name", -1));
+    assert_eq!(row_names(&v), ["z", "y", "x"], "changed elsewhere");
+    land(&mut v, 10, &["z", "x", "y"], None);
+    assert_eq!(row_names(&v), ["z", "x", "y"], "forgotten elsewhere: as it came");
+    assert!(v.local_sort.is_none());
+
+    // A reply nobody waits for any more changes nothing, the sort neither.
+    v.paging.loading = Some(12);
+    v.on_page_remembering(11, names_page(&["q"]), false, 1, by("name", 1));
+    assert_eq!(row_names(&v), ["z", "x", "y"]);
+    assert!(v.local_sort.is_none());
+
+    // A field the page doesn't have (a projection): nothing moves, and
+    // the view still has the sort for the header and the next page.
+    land(&mut v, 12, &["b", "c", "a"], by("price", 1));
+    assert_eq!(row_names(&v), ["b", "c", "a"]);
+    assert_eq!(v.sorted_by("price"), Some(1));
+
+    // Inside a drill the view's own sort stays, as before.
+    land(&mut v, 13, &["b", "c", "a"], None);
+    assert!(v.step_into(0, "meta", false));
+    v.sort_by("meta.rank".into(), Some(1));
+    land(&mut v, 14, &["b", "c", "a"], by("name", -1));
+    assert_eq!(v.local_sort.as_ref().map(|s| s.path.as_str()), Some("meta.rank"));
+    assert_eq!(row_names(&v), ["a", "c", "b"]);
+}
+
+/// IntelliShell gives an aggregation's result the header sort the result
+/// at its line had in the last run: it starts in that order, unless the
+/// script is another now and the result has no such field. A find()'s
+/// order is its collection's, which comes with its page.
+#[test]
+fn a_static_result_starts_in_the_sort_it_is_given() {
+    let docs = |names: &[&str]| names.iter().enumerate().map(|(i, n)| doc! { "_id": i as i32, "name": *n }).collect::<Vec<_>>();
+    let mut h = Harness::new();
+    let mut v = ResultView::new(1, "Aggregate", Source::Static { docs: docs(&["b", "c", "a"]), truncated: false });
+    v.start_sorted("name".into(), -1);
+    h.frame(&mut v, vec![]);
+    assert_eq!(row_names(&v), ["c", "b", "a"]);
+    assert_eq!(v.sorted_by("name"), Some(-1), "the header shows it");
+
+    let mut v = ResultView::new(2, "Aggregate", Source::Static { docs: docs(&["b", "c", "a"]), truncated: false });
+    v.start_sorted("price".into(), 1);
+    h.frame(&mut v, vec![]);
+    assert_eq!(row_names(&v), ["b", "c", "a"]);
+    assert!(v.local_sort.is_none(), "no such field: no sort to take off again");
+
+    let mut v = find_view(names_page(&["b", "c", "a"]));
+    v.start_sorted("name".into(), 1);
+    assert_eq!(row_names(&v), ["b", "c", "a"]);
+    assert!(v.local_sort.is_none());
+}
+
+/// The column menu's Sort Ascending/Descending on a result that is no
+/// query (an aggregation's) is the same choice as a header click, made
+/// another way: at the top level it is reported too, so that it is what
+/// the result at that line starts in, not an older header click.
+#[test]
+fn a_menu_sort_of_a_static_result_is_reported() {
+    let docs: Vec<Document> = ["b", "c", "a"].iter().enumerate().map(|(i, n)| doc! { "_id": i as i32, "name": *n, "meta": { "rank": 3 - i as i32 } }).collect();
+    let sorts = |acts: Vec<(u64, ViewAction)>| acts.into_iter().filter_map(|(_, a)| if let ViewAction::HeaderSort(sort) = a { Some(sort) } else { None }).collect::<Vec<_>>();
+    let mut h = Harness::new();
+    let mut v = ResultView::new(1, "Aggregate", Source::Static { docs, truncated: false });
+    h.frame(&mut v, vec![]);
+    let (_, texts) = h.frame(&mut v, vec![]);
+    let cell = cell_at(&v, &texts, "c", "name");
+    assert_eq!(sorts(h.menu_item(&mut v, cell, "Column", "Sort Descending")), vec![Some(("name".to_string(), -1))]);
+    assert_eq!(row_names(&v), ["c", "b", "a"]);
+    assert_eq!(sorts(h.menu_item(&mut v, cell, "Column", "Sort Ascending")), vec![Some(("name".to_string(), 1))]);
+    assert_eq!(row_names(&v), ["a", "b", "c"]);
+
+    // Stepped into `meta`: the menu sorts that level, and says nothing.
+    assert!(v.step_into(0, "meta", false));
+    h.frame(&mut v, vec![]);
+    let (_, texts) = h.frame(&mut v, vec![]);
+    let cell = cell_at(&v, &texts, "3", "rank");
+    assert_eq!(sorts(h.menu_item(&mut v, cell, "Column", "Sort Ascending")), vec![]);
+    assert_eq!(v.local_sort.as_ref().map(|s| (s.path.as_str(), s.dir)), Some(("meta.rank", 1)), "sorted all the same");
 }
 
 /// Each text drawn in a frame, with its centre.
@@ -169,6 +327,22 @@ impl Harness {
         let mut drawn = Vec::new();
         out.shapes.iter().for_each(|s| texts(&s.shape, &mut drawn));
         (actions, drawn)
+    }
+
+    /// One frame: each text drawn whole (inside its clip rectangle), with
+    /// the rectangle it is drawn in. What the frame copied is in `copied`.
+    fn drawn(&mut self, v: &mut ResultView, events: Vec<Event>) -> Vec<(String, egui::Rect)> {
+        let (_, mut out) = self.run(v, Some(egui::vec2(1400.0, 900.0)), events);
+        for c in std::mem::take(&mut out.platform_output.commands) {
+            if let egui::OutputCommand::CopyText(t) = c {
+                self.copied = Some(t);
+            }
+        }
+        let text = |s: &egui::epaint::ClippedShape| match &s.shape {
+            egui::Shape::Text(t) => Some((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()))).filter(|(_, r)| s.clip_rect.contains_rect(*r)),
+            _ => None,
+        };
+        out.shapes.iter().filter_map(text).collect()
     }
 
     /// A primary click at `at`; returns the actions it made.
@@ -3171,4 +3345,448 @@ fn report_json_page_turn() {
     }
     let shown = landed.elapsed().as_secs_f64() * 1000.0;
     eprintln!("page turn in the JSON view: {builds} JSON text builds started; the new page's text shown {shown:.1} ms after it landed");
+}
+
+/// The JSON view of 300 small documents, for the tests of selecting its
+/// text: each document's `name` line is unlike any other line, so a test
+/// can say where it presses ("after the 2nd character of document 7's
+/// name line") and what text lies between two such places.
+struct Selecting {
+    h: Harness,
+    v: ResultView,
+}
+
+impl Selecting {
+    /// Document 5's name is Thai (three bytes a character, and marks that
+    /// stand over other letters).
+    fn name(doc: usize) -> String {
+        if doc == 5 { "สวัสดีครับ".to_string() } else { format!("Position {doc}") }
+    }
+
+    fn name_line(doc: usize) -> String {
+        format!("    \"name\" : \"{}\"", Self::name(doc))
+    }
+
+    fn new() -> Self {
+        let docs: Vec<Document> = (0..300).map(|i| doc! { "_id": i as i32, "name": Self::name(i) }).collect();
+        let mut h = Harness::new();
+        let mut v = find_view(raw_page(&docs));
+        v.mode = Mode::Json;
+        json_settles(&mut h, &mut v);
+        h.drawn(&mut v, vec![]);
+        Self { h, v }
+    }
+
+    fn frame(&mut self, events: Vec<Event>) -> Vec<(String, egui::Rect)> {
+        self.h.drawn(&mut self.v, events)
+    }
+
+    /// The documents whose name line is in view now, and where it is drawn.
+    fn shown(&mut self) -> Vec<(usize, egui::Rect)> {
+        let drawn = self.frame(vec![]);
+        (0..300).filter_map(|d| drawn.iter().find(|(t, _)| *t == Self::name_line(d)).map(|(_, r)| (d, *r))).collect()
+    }
+
+    /// The last document whose name line is in view now.
+    fn last_shown(&mut self) -> usize {
+        self.shown().last().expect("name lines in view").0
+    }
+
+    /// On screen now: just right of the `k`th character boundary of
+    /// document `doc`'s name line (its characters all as wide: not the Thai one).
+    fn at(&mut self, doc: usize, k: usize) -> egui::Pos2 {
+        let shown = self.shown();
+        let rect = shown.iter().find(|(d, _)| *d == doc).unwrap_or_else(|| panic!("document {doc}'s name line is in view")).1;
+        let chars = Self::name_line(doc).chars().count();
+        pos2(rect.left() + rect.width() * k as f32 / chars as f32 + 1.0, rect.center().y)
+    }
+
+    /// The view's text from the `a.1`th character of document `a.0`'s name
+    /// line to the `b.1`th of document `b.0`'s.
+    fn between(&self, a: (usize, usize), b: (usize, usize)) -> String {
+        let lines = self.v.json.lines.as_ref().expect("the text is built");
+        let offset = |(doc, k): (usize, usize)| {
+            let line = (0..lines.len()).find(|i| lines.line(*i) == Self::name_line(doc)).expect("the name line");
+            lines.starts[line] + lines.line(line).char_indices().nth(k).map_or(lines.line(line).len(), |(b, _)| b)
+        };
+        lines.text[offset(a)..offset(b)].to_string()
+    }
+
+    fn button(at: egui::Pos2, pressed: bool, modifiers: Modifiers) -> Event {
+        Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers }
+    }
+
+    fn press(&mut self, at: egui::Pos2) {
+        self.frame(vec![Event::PointerMoved(at)]);
+        self.frame(vec![Self::button(at, true, Modifiers::NONE)]);
+    }
+
+    fn move_to(&mut self, at: egui::Pos2) {
+        self.frame(vec![Event::PointerMoved(at)]);
+    }
+
+    fn release(&mut self, at: egui::Pos2) {
+        self.frame(vec![Self::button(at, false, Modifiers::NONE)]);
+        self.frame(vec![]);
+    }
+
+    fn click(&mut self, at: egui::Pos2) {
+        self.press(at);
+        self.release(at);
+    }
+
+    fn shift_click(&mut self, at: egui::Pos2) {
+        self.frame(vec![Event::ModifiersChanged(Modifiers::SHIFT), Event::PointerMoved(at)]);
+        self.frame(vec![Self::button(at, true, Modifiers::SHIFT)]);
+        self.frame(vec![Self::button(at, false, Modifiers::SHIFT), Event::ModifiersChanged(Modifiers::NONE)]);
+        self.frame(vec![]);
+    }
+
+    /// The wheel, turned far down, the pointer over the view; then the
+    /// frames egui spreads a turn of the wheel over.
+    fn wheel_down(&mut self) {
+        self.frame(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -3000.0), phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE }]);
+        for _ in 0..60 {
+            self.frame(vec![]);
+        }
+    }
+
+    /// ⌘C: what it put on the clipboard.
+    fn copy(&mut self) -> Option<String> {
+        self.h.copied = None;
+        self.frame(vec![Event::Copy]);
+        self.h.copied.take()
+    }
+}
+
+/// A drag in the JSON view selects the text from where it began to where
+/// the pointer is, across lines, and ⌘C copies exactly that.
+#[test]
+fn a_drag_in_the_json_view_selects_its_text() {
+    let mut s = Selecting::new();
+    let (from, to) = (s.at(1, 2), s.at(3, 8));
+    s.press(from);
+    s.move_to(to);
+    s.release(to);
+    assert_eq!(s.copy(), Some(s.between((1, 2), (3, 8))));
+    // Upwards too: the same text.
+    s.press(to);
+    s.move_to(from);
+    s.release(from);
+    assert_eq!(s.copy(), Some(s.between((1, 2), (3, 8))));
+}
+
+/// A double click selects the word under it, a triple click its line.
+#[test]
+fn a_double_click_in_the_json_view_selects_a_word() {
+    let mut s = Selecting::new();
+    // `    "name" : "Position 1"`: the 16th character is inside "Position".
+    let at = s.at(1, 16);
+    s.click(at);
+    s.click(at);
+    assert_eq!(s.copy().as_deref(), Some("Position"));
+    s.click(at);
+    assert_eq!(s.copy(), Some(Selecting::name_line(1)), "the third click: the line");
+}
+
+/// Esc drops the selection, and so does a press outside the view.
+#[test]
+fn a_json_selection_is_dropped_by_esc_and_by_a_press_elsewhere() {
+    let mut s = Selecting::new();
+    let (from, to) = (s.at(1, 2), s.at(3, 8));
+    let select = |s: &mut Selecting| {
+        s.press(from);
+        s.move_to(to);
+        s.release(to);
+        assert!(s.copy().is_some(), "selected");
+    };
+    select(&mut s);
+    s.frame(vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+    assert_eq!(s.copy(), None, "Esc");
+    select(&mut s);
+    // The breadcrumb's row, right of its text: nothing to click there.
+    let above = s.at(0, 0).y - 60.0;
+    s.click(pos2(1300.0, above));
+    assert_eq!(s.copy(), None, "a press outside the view");
+}
+
+/// The reported bug: a selection could not go past what the screen shows.
+/// The pointer held below the view, the view scrolls on and the selection
+/// follows, from where the drag began: ⌘C copies all of it, the lines no
+/// longer on screen too.
+#[test]
+fn a_json_selection_goes_on_past_the_bottom_of_the_view() {
+    // Just below the view, 12 documents or so in three seconds; far below
+    // the window, the fastest it goes: some 200.
+    for (below, at_least) in [(895.0, 10), (1400.0, 150)] {
+        let mut s = Selecting::new();
+        let from = s.at(1, 2);
+        let first_screen = s.last_shown();
+        s.press(from);
+        // Below the view (and, at 1400, below the window), then held still.
+        s.move_to(pos2(from.x, below));
+        for _ in 0..180 {
+            s.frame(vec![]);
+        }
+        // Back in the view the scrolling stops.
+        s.move_to(pos2(from.x, 450.0));
+        let doc = s.last_shown();
+        assert!(doc >= first_screen + at_least, "held at {below}, the view scrolled on, as fast as it should: document {first_screen} was the last in view, now {doc} is");
+        let to = s.at(doc, 8);
+        s.move_to(to);
+        s.release(to);
+        assert_eq!(s.copy(), Some(s.between((1, 2), (doc, 8))), "held at {below}");
+    }
+}
+
+/// At the end of the text the view stops there: held below it, a drag
+/// neither scrolls past the last line nor makes the text jump.
+#[test]
+fn a_json_selection_held_past_the_end_leaves_the_text_still() {
+    let mut s = Selecting::new();
+    s.move_to(pos2(700.0, 450.0));
+    for _ in 0..12 {
+        s.wheel_down();
+    }
+    let last_line = |s: &mut Selecting| s.shown().last().map(|(d, r)| (*d, r.top()));
+    let end = last_line(&mut s).expect("name lines in view");
+    assert_eq!(end.0, 299, "the end of the text is in view");
+    let from = s.at(297, 2);
+    s.press(from);
+    s.move_to(pos2(from.x, 895.0));
+    for frame in 0..60 {
+        assert_eq!(last_line(&mut s), Some(end), "frame {frame}");
+    }
+    s.release(pos2(from.x, 895.0));
+    assert_eq!(s.copy().map(|t| t.len()), Some(s.between((297, 2), (299, 99)).len() + "\n}".len()), "to the end of the text");
+}
+
+/// Upwards as well: the pointer held above the view scrolls back up.
+#[test]
+fn a_json_selection_goes_on_past_the_top_of_the_view() {
+    let mut s = Selecting::new();
+    s.move_to(pos2(700.0, 450.0));
+    s.wheel_down();
+    let from_doc = s.last_shown();
+    assert!(from_doc > 20, "scrolled down first");
+    let from = s.at(from_doc, 8);
+    s.press(from);
+    // Over the toolbar, above the view.
+    s.move_to(pos2(from.x, 10.0));
+    let mut frames = 0;
+    while s.shown().first().is_none_or(|(d, _)| *d > 0) {
+        frames += 1;
+        assert!(frames < 2_000, "the view scrolls back to the first document");
+    }
+    // Back in the view the scrolling stops.
+    s.move_to(pos2(from.x, 450.0));
+    let to = s.at(1, 2);
+    s.move_to(to);
+    s.release(to);
+    assert_eq!(s.copy(), Some(s.between((1, 2), (from_doc, 8))));
+}
+
+/// The wheel turned in the middle of a drag: the selection still begins
+/// where the drag did, now off screen.
+#[test]
+fn a_json_selection_stays_while_the_wheel_scrolls() {
+    let mut s = Selecting::new();
+    let from = s.at(1, 2);
+    let first_screen = s.last_shown();
+    s.press(from);
+    let nearby = s.at(2, 4);
+    s.move_to(nearby);
+    s.wheel_down();
+    let doc = s.last_shown();
+    assert!(doc > first_screen + 20, "the wheel scrolled the view: document {first_screen} was the last in view, now {doc} is");
+    let to = s.at(doc, 8);
+    s.move_to(to);
+    s.release(to);
+    assert_eq!(s.copy(), Some(s.between((1, 2), (doc, 8))));
+}
+
+/// A click, then ⇧click further down, after scrolling there: everything
+/// between the two.
+#[test]
+fn a_shift_click_extends_a_json_selection_past_the_screen() {
+    let mut s = Selecting::new();
+    let from = s.at(1, 2);
+    s.click(from);
+    s.wheel_down();
+    let doc = s.last_shown();
+    let to = s.at(doc, 8);
+    s.shift_click(to);
+    assert_eq!(s.copy(), Some(s.between((1, 2), (doc, 8))));
+    // And back up, from the same beginning.
+    let nearer = s.at(doc - 3, 4);
+    s.shift_click(nearer);
+    assert_eq!(s.copy(), Some(s.between((1, 2), (doc - 3, 4))));
+}
+
+/// The selection is in bytes of the text and the pointer in characters:
+/// through a Thai line it copies whole characters, and a press inside
+/// that line begins on one.
+#[test]
+fn a_json_selection_through_thai_text_copies_whole_characters() {
+    let mut s = Selecting::new();
+    let (from, to) = (s.at(4, 2), s.at(6, 8));
+    s.press(from);
+    s.move_to(to);
+    s.release(to);
+    assert_eq!(s.copy(), Some(s.between((4, 2), (6, 8))));
+    let thai = s.shown().iter().find(|(d, _)| *d == 5).expect("the Thai line is in view").1;
+    let inside = pos2(thai.left() + thai.width() * 0.7, thai.center().y);
+    s.press(inside);
+    s.move_to(to);
+    s.release(to);
+    let copied = s.copy().expect("copied");
+    let (whole, none) = (s.between((5, 0), (6, 8)), s.between((5, 99), (6, 8)));
+    assert!(whole.ends_with(&copied) && copied.len() < whole.len() && copied.len() > none.len(), "from inside the Thai line: {copied:?}");
+}
+
+/// The selection is drawn on the lines it covers: the selected part of its
+/// first and last lines, all of those between (a blank one as its one
+/// space), and no other line.
+#[test]
+fn a_json_selection_is_drawn_on_its_lines() {
+    let mut s = Selecting::new();
+    let (from, to) = (s.at(1, 2), s.at(2, 8));
+    s.press(from);
+    s.move_to(to);
+    // Each line drawn, top to bottom, with the bytes drawn as selected.
+    let marked = |s: &mut Selecting| -> Vec<(String, Vec<std::ops::Range<usize>>)> {
+        let (_, out) = s.h.run(&mut s.v, Some(egui::vec2(1400.0, 900.0)), vec![]);
+        let mut lines: Vec<_> = out.shapes.iter().filter_map(|c| if let egui::Shape::Text(t) = &c.shape { Some(t) } else { None }).filter(|t| t.pos.x < 400.0 && t.pos.y > 60.0 && t.pos.y < 400.0).collect();
+        lines.sort_by(|a, b| a.pos.y.total_cmp(&b.pos.y));
+        lines.iter().map(|t| (t.galley.text().to_string(), t.galley.job.sections.iter().filter(|s| s.format.background == theme::SELECTION).map(|s| s.byte_range.start.0..s.byte_range.end.0).collect())).collect()
+    };
+    let join = |r: &[std::ops::Range<usize>]| r.first().map(|a| a.start..r.last().unwrap().end);
+    let lines = marked(&mut s);
+    let at = |text: &str| lines.iter().position(|(t, _)| t == text).unwrap_or_else(|| panic!("{text} is drawn: {lines:?}"));
+    let (first, last) = (at(&Selecting::name_line(1)), at(&Selecting::name_line(2)));
+    assert_eq!(join(&lines[first].1), Some(2..Selecting::name_line(1).len()), "from where the press was to the end of its line");
+    assert_eq!(join(&lines[last].1), Some(0..8), "to where the pointer is");
+    let between: Vec<_> = lines[first + 1..last].iter().map(|(t, m)| (t.as_str(), join(m))).collect();
+    assert_eq!(between, vec![("}", Some(0..1)), (" ", Some(0..1)), ("// 3", Some(0..4)), ("{", Some(0..1)), ("    \"_id\" : 2,", Some(0..14))], "every line between, the blank one too");
+    assert!(lines[..first].iter().chain(&lines[last + 1..]).all(|(_, m)| m.is_empty()), "and no other line: {lines:?}");
+    s.release(to);
+    assert_eq!(marked(&mut s), lines, "let go, it stays as it was");
+}
+
+/// The pointer leaves the window in the middle of a drag (the JSON view
+/// ends just above the window's bottom edge): the view scrolls on.
+#[test]
+fn a_json_selection_goes_on_when_the_pointer_leaves_the_window() {
+    let mut s = Selecting::new();
+    let from = s.at(1, 2);
+    let first_screen = s.last_shown();
+    s.press(from);
+    s.move_to(pos2(from.x, 899.0));
+    s.frame(vec![Event::PointerGone]);
+    for _ in 0..180 {
+        s.frame(vec![]);
+    }
+    s.move_to(pos2(from.x, 450.0));
+    let doc = s.last_shown();
+    assert!(doc > first_screen + 2, "the view scrolled on: document {first_screen} was the last in view, now {doc} is");
+    let to = s.at(doc, 8);
+    s.move_to(to);
+    s.release(to);
+    assert_eq!(s.copy(), Some(s.between((1, 2), (doc, 8))));
+}
+
+/// The selection is places in the text shown: a text built again (the
+/// rows sorted, another page) has none, and ⌘C copies nothing of the old.
+#[test]
+fn a_json_selection_does_not_outlive_its_text() {
+    let mut s = Selecting::new();
+    let (from, to) = (s.at(1, 2), s.at(3, 8));
+    s.press(from);
+    s.move_to(to);
+    s.release(to);
+    assert!(s.copy().is_some());
+    // As many lines, as long: every place of the old text is in the new one.
+    let other: Vec<Document> = (0..300).map(|i| doc! { "_id": i, "name": format!("Elsewhere{i}") }).collect();
+    s.v.rows = Docs::from_docs(&other);
+    s.v.rows_changed();
+    json_settles(&mut s.h, &mut s.v);
+    s.frame(vec![]);
+    assert_eq!(s.copy(), None);
+}
+
+/// ⌘A takes the place of what a drag selected: ⌘C then copies everything.
+/// And a press in the view takes the place of ⌘A.
+#[test]
+fn command_a_takes_the_place_of_a_json_selection() {
+    let mut s = Selecting::new();
+    let (from, to) = (s.at(1, 2), s.at(3, 8));
+    s.press(from);
+    s.move_to(to);
+    s.release(to);
+    s.frame(vec![Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND }]);
+    s.h.copied = None;
+    s.frame(vec![Event::Copy]);
+    let end = Instant::now() + std::time::Duration::from_secs(60);
+    while s.h.copied.is_none() && Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        s.frame(vec![]);
+    }
+    let all = s.h.copied.take().expect("⌘A ⌘C copied");
+    assert!(all.contains("Position 299") && all.contains("Position 0"), "everything");
+    s.press(from);
+    s.move_to(to);
+    s.release(to);
+    assert_eq!(s.copy(), Some(s.between((1, 2), (3, 8))), "the drag again");
+}
+
+/// With the find bar open and typed in, a drag in the view still selects
+/// and ⌘C copies it (find something, then copy the text beside it).
+#[test]
+fn a_json_selection_is_copied_with_the_find_bar_open() {
+    let mut s = Selecting::new();
+    s.move_to(pos2(700.0, 450.0));
+    s.frame(vec![Event::Key { key: Key::F, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND }]);
+    s.frame(vec![]);
+    s.frame(vec![Event::Text("Position 2".into())]);
+    assert!(s.v.find_open() && s.v.json.find.as_ref().is_some_and(|f| f.text == "Position 2"), "typed into the find bar");
+    let (from, to) = (s.at(1, 2), s.at(3, 8));
+    s.press(from);
+    s.move_to(to);
+    s.release(to);
+    assert_eq!(s.copy(), Some(s.between((1, 2), (3, 8))));
+}
+
+/// A line wider than the view: the pointer held right of the view scrolls
+/// it sideways, and the selection follows.
+#[test]
+fn a_json_selection_goes_on_past_the_right_of_the_view() {
+    let long: String = (0..400).map(|i| format!("w{i} ")).collect();
+    let docs = vec![doc! { "_id": 1, "name": "short" }, doc! { "_id": 2, "name": long.clone() }];
+    let mut h = Harness::new();
+    let mut v = find_view(raw_page(&docs));
+    v.mode = Mode::Json;
+    json_settles(&mut h, &mut v);
+    let drawn = h.drawn(&mut v, vec![]);
+    // The long line is two lines under the first document's closing brace... found by its place: under `    "_id" : 2,`.
+    let id = drawn.iter().find(|(t, _)| t == "    \"_id\" : 2,").expect("the line above the long one").1;
+    let (left, y) = (id.left(), id.center().y + id.height());
+    let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let from = pos2(left + 1.0, y);
+    h.drawn(&mut v, vec![Event::PointerMoved(from)]);
+    h.drawn(&mut v, vec![button(from, true)]);
+    // Right of the window, on the same line; held.
+    h.drawn(&mut v, vec![Event::PointerMoved(pos2(1500.0, y))]);
+    for _ in 0..600 {
+        h.drawn(&mut v, vec![]);
+    }
+    let end = pos2(1300.0, y);
+    h.drawn(&mut v, vec![Event::PointerMoved(end)]);
+    h.drawn(&mut v, vec![button(end, false)]);
+    h.copied = None;
+    h.drawn(&mut v, vec![Event::Copy]);
+    let copied = h.copied.take().expect("copied");
+    let line = format!("    \"name\" : \"{long}\"");
+    assert!(line.starts_with(&copied), "from the line's beginning: {copied:?}");
+    // 1,400 points show some 180 characters of this font.
+    assert!(copied.len() > 400, "past what the view showed at first: {} bytes", copied.len());
 }

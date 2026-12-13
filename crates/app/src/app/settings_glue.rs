@@ -50,6 +50,8 @@ impl RongoApp {
     /// Opens Settings and measures the history for its Collection History section.
     pub(super) fn open_settings(&mut self) {
         self.settings_dialog = Some(SettingsDialog::new(&self.settings));
+        // Check for Updates' last result was for the last time it was open.
+        self.update.checked = self.update.checking.as_ref().map(|_| crate::update::Checked::Checking);
         self.history_files.rescan(&self.ctx);
     }
 
@@ -127,6 +129,12 @@ impl RongoApp {
                 }
             }
             SettingsAction::ResetVault => self.ask_reset(),
+            SettingsAction::CheckForUpdates => self.check_for_updates(),
+            SettingsAction::UpdateAndRestart(version) => {
+                self.settings_dialog = None;
+                self.update_from_settings(version);
+            }
+            SettingsAction::OpenDownloadPage(version) => self.open_release_page(version),
         }
     }
 

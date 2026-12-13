@@ -24,6 +24,12 @@ impl ResultView {
                 Event::Copy if self.json.all && !alt && !self.rows.is_empty() => {
                     self.json.copy = Some(Build::start(self.rows.clone(), self.paging.offset as usize, Style::Editable, ui.ctx().clone()));
                 }
+                // The JSON view's selected text, as it is shown.
+                Event::Copy if self.mode == Mode::Json && !self.json.sel.is_empty() && !alt => {
+                    if let Some(text) = self.json.lines.as_ref().and_then(|l| self.json.sel.text(l)) {
+                        ui.ctx().copy_text(text);
+                    }
+                }
                 Event::Copy if !self.selection.selected.is_empty() && !alt => ui.ctx().copy_text(self.copy_text()),
                 Event::Paste(text) => actions.extend(self.paste(text)),
                 _ => {}
@@ -39,17 +45,18 @@ impl ResultView {
         }
         if key(ui, Modifiers::COMMAND, Key::A) {
             if self.mode == Mode::Json {
-                // Lines off screen aren't laid out, so egui can't select them:
-                // select-all is ours, and a drag selection would fight it.
+                // All of it, for ⌘C to copy as text that pastes back
+                // (`Event::Copy` above), instead of what a drag selected.
                 self.json.all = true;
-                ui.ctx().with_plugin(|s: &mut egui::text_selection::LabelSelectionState| s.clear_selection());
+                self.json.sel.clear();
             } else {
                 self.selection.selected = (0..self.resolved().len()).collect();
                 self.selection.anchor = Some(0);
             }
         }
-        if self.json.all && ui.input(|i| i.key_pressed(Key::Escape)) {
+        if (self.json.all || !self.json.sel.is_empty()) && ui.input(|i| i.key_pressed(Key::Escape)) {
             self.json.all = false;
+            self.json.sel.clear();
         } else if key(ui, Modifiers::NONE, Key::Escape) && !self.drill.is_empty() {
             let mut d = self.drill.clone();
             d.pop();

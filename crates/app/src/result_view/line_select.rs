@@ -8,6 +8,7 @@ use egui::text_selection::text_cursor_state::{ccursor_next_word, ccursor_previou
 use egui::{Pos2, Sense, Ui, Vec2, vec2};
 
 use super::json_text::TextLines;
+use crate::drag_scroll;
 
 /// A place in the text: a line, and a byte of it (where a character begins).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
@@ -140,16 +141,7 @@ impl LineSelection {
             if let Some(ends) = &mut self.ends {
                 ends.1 = place(pos);
             }
-            // Past an edge the view scrolls on, faster the further past:
-            // at least 12 lines a second, so that just under the view (the
-            // window often ends there) still gets somewhere.
-            let dt = ui.input(|i| i.stable_dt).min(0.1);
-            let past = |p: f32, r: egui::Rangef| if p < r.min { p - r.min } else { (p - r.max).max(0.0) };
-            let speed = |d: f32| if d == 0.0 { 0.0 } else { d.signum() * (d.abs() * 20.0).clamp(row_h * 12.0, row_h * 400.0) };
-            let mut scroll = vec2(speed(past(pos.x, view.x_range())), speed(past(pos.y, view.y_range()))) * dt;
-            if ui.ctx().dragged_id().is_some() {
-                scroll -= ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta));
-            }
+            let scroll = drag_scroll::scroll(ui, pos, view, row_h);
             // Asked of the scroll area this way, a view that follows its
             // end (the raw output) lets go of it, and the area stops at
             // its ends itself (it must not be animated: `line_view`).

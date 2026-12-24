@@ -8,7 +8,9 @@ use rongo_core::bson::{Bson, Document, doc};
 use rongo_core::format::{self, Style};
 use rongo_core::{Command, ConnId, ExportFormat, ExportSpec, FindSpec, ImportFormat, Namespace, RequestId};
 
+use crate::drag_scroll;
 use crate::index_form::{IndexForm, Purpose};
+use crate::movable::{self, Movable};
 use crate::theme;
 
 pub struct ToolDialog {
@@ -25,6 +27,8 @@ pub struct ToolDialog {
     /// The code field's laid-out text (one shows at a time), dropped with
     /// the dialog.
     layout: theme::CodeLayout,
+    /// Where it is and how big, for the kinds with a code field.
+    place: Movable,
     /// The connection is read-only (kept current by the app): Add as New
     /// Index… is greyed out.
     pub read_only: bool,
@@ -159,7 +163,7 @@ pub enum ToolAction {
 impl ToolDialog {
     pub fn new(conn: ConnId, view: Option<u64>, kind: ToolKind) -> Self {
         let refresh_tree = matches!(kind, ToolKind::Index(_) | ToolKind::Import { .. });
-        Self { conn, view, refresh_tree, running: None, error: None, kind, typed: false, layout: theme::CodeLayout::default(), read_only: false }
+        Self { conn, view, refresh_tree, running: None, error: None, kind, typed: false, layout: theme::CodeLayout::default(), place: Movable::default(), read_only: false }
     }
 
     /// `fields` are the collection's field names for the field picker.
@@ -327,8 +331,6 @@ impl ToolDialog {
     }
 
     pub fn show(&mut self, ctx: &Context) -> Option<ToolAction> {
-        let mut action = None;
-        let busy = self.running.is_some();
         let title = match &self.kind {
             ToolKind::Index(f) => f.title(),
             ToolKind::Validator { ns, .. } => format!("{}  Validator — {ns}", icon::SHIELD_CHECK),
@@ -339,68 +341,97 @@ impl ToolDialog {
             ToolKind::Value { path, .. } => format!("{}  Edit Value — {path}", icon::PENCIL_SIMPLE),
         };
         let edits = theme::text_edits(ctx);
-        let modal = Modal::new(Id::new("tool-dialog")).show(ctx, |ui| {
-            ui.set_width(if matches!(self.kind, ToolKind::Index(_)) { 780.0 } else { 640.0 });
-            ui.heading(title);
-            ui.add_space(6.0);
-            let primary = match &mut self.kind {
-                ToolKind::Index(f) => {
-                    f.ui(ui);
-                    f.primary()
-                }
-                ToolKind::Validator { loading, text, level, action, .. } => validator_form(ui, loading.is_some(), text, level, action, &mut self.layout),
-                ToolKind::Bulk(b) => bulk_form(ui, b, &mut self.layout),
-                ToolKind::Export { scope, format, path, fields, query, query_text, query_hover, .. } => export_form(ui, query, (query_text, query_hover), scope, format, path, fields),
-                ToolKind::Import { db, coll, path, format } => import_form(ui, db, coll, path, format),
-                ToolKind::Value { text, .. } => {
-                    ui.weak("Shell syntax: \"text\", 42, Double(1), NumberLong(\"…\"), ISODate(\"…\"), ObjectId(\"…\"), { … }, [ … ]");
-                    code_field(ui, text, 8, &mut self.layout);
-                    "Save"
-                }
-            };
-            if let Some(e) = &self.error {
-                theme::error_note(ui, e);
-            }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                // View details and Edit index: a new index from this one,
-                // for what Edit index doesn't change.
-                if let ToolKind::Index(f) = &self.kind
-                    && let Some(listed) = f.listed()
-                {
-                    let r = ui.add_enabled(!busy && !self.read_only, egui::Button::new("Add as New Index…"));
-                    let r = if self.read_only { r.on_disabled_hover_text(crate::result_view::LOCKED) } else { r };
-                    if r.on_hover_text("Add Index filled from this index, with no name: change what you need, create it, then drop this one yourself").clicked() {
-                        action = Some(ToolAction::AddAsNew(f.ns.clone(), listed.clone()));
-                    }
-                }
-                if busy {
-                    ui.spinner();
-                    ui.label("Working…");
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let danger = matches!(&self.kind, ToolKind::Bulk(b) if b.delete);
-                    if ui.add_enabled(!busy && self.ready(), theme::primary_button(primary, danger)).clicked() {
-                        match self.build() {
-                            Ok(cmd) => {
-                                self.error = None;
-                                action = Some(ToolAction::Send(cmd));
-                            }
-                            Err(e) => self.error = Some(e),
-                        }
-                    }
-                    if ui.button("Cancel").clicked() {
-                        action = Some(ToolAction::Close);
-                    }
+        let id = Id::new("tool-dialog");
+        // The kinds with a code field move and resize, each remembering its
+        // size: the field (its height) takes what the dialog gains.
+        let sized = match &self.kind {
+            ToolKind::Validator { .. } => Some(("validator", 240.0)),
+            ToolKind::Bulk(_) => Some(("update-delete", 180.0)),
+            ToolKind::Value { .. } => Some(("edit-value", 160.0)),
+            ToolKind::Index(_) | ToolKind::Export { .. } | ToolKind::Import { .. } => None,
+        };
+        let modal = match sized {
+            Some((key, fill)) => {
+                let mut place = std::mem::take(&mut self.place);
+                let modal = place.show(ctx, id, key, title, vec2(640.0, fill), |ui, fill| {
+                    ui.add_space(6.0);
+                    self.body(ui, fill)
                 });
-            });
-        });
+                self.place = place;
+                modal
+            }
+            None => Modal::new(id).show(ctx, |ui| {
+                ui.set_width(if matches!(self.kind, ToolKind::Index(_)) { 780.0 } else { 640.0 });
+                ui.heading(title);
+                ui.add_space(6.0);
+                self.body(ui, 0.0)
+            }),
+        };
         // Edit index's Hidden is a box, not typed text: a pending change counts too.
         let edited = matches!(&self.kind, ToolKind::Index(f) if f.purpose == Purpose::Edit && f.ready());
         self.typed |= theme::text_edits(ctx) > edits || edited;
-        if theme::may_close(&modal, self.typed) && action.is_none() && !busy {
-            action = Some(ToolAction::Close);
+        if theme::may_close(&modal, self.typed) && modal.inner.is_none() && self.running.is_none() {
+            return Some(ToolAction::Close);
         }
+        modal.inner
+    }
+
+    /// What the dialog holds below its heading; `fill` is the height of its
+    /// code field, for the kinds with one.
+    fn body(&mut self, ui: &mut Ui, fill: f32) -> Option<ToolAction> {
+        let mut action = None;
+        let busy = self.running.is_some();
+        let primary = match &mut self.kind {
+            ToolKind::Index(f) => {
+                f.ui(ui);
+                f.primary()
+            }
+            ToolKind::Validator { loading, text, level, action, .. } => validator_form(ui, loading.is_some(), text, level, action, fill, &mut self.layout),
+            ToolKind::Bulk(b) => bulk_form(ui, b, fill, &mut self.layout),
+            ToolKind::Export { scope, format, path, fields, query, query_text, query_hover, .. } => export_form(ui, query, (query_text, query_hover), scope, format, path, fields),
+            ToolKind::Import { db, coll, path, format } => import_form(ui, db, coll, path, format),
+            ToolKind::Value { text, .. } => {
+                ui.weak("Shell syntax: \"text\", 42, Double(1), NumberLong(\"…\"), ISODate(\"…\"), ObjectId(\"…\"), { … }, [ … ]");
+                code_field(ui, text, fill, &mut self.layout);
+                "Save"
+            }
+        };
+        if let Some(e) = &self.error {
+            theme::error_note(ui, e);
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            // View details and Edit index: a new index from this one,
+            // for what Edit index doesn't change.
+            if let ToolKind::Index(f) = &self.kind
+                && let Some(listed) = f.listed()
+            {
+                let r = ui.add_enabled(!busy && !self.read_only, egui::Button::new("Add as New Index…"));
+                let r = if self.read_only { r.on_disabled_hover_text(crate::result_view::LOCKED) } else { r };
+                if r.on_hover_text("Add Index filled from this index, with no name: change what you need, create it, then drop this one yourself").clicked() {
+                    action = Some(ToolAction::AddAsNew(f.ns.clone(), listed.clone()));
+                }
+            }
+            if busy {
+                ui.spinner();
+                ui.label("Working…");
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let danger = matches!(&self.kind, ToolKind::Bulk(b) if b.delete);
+                if ui.add_enabled(!busy && self.ready(), theme::primary_button(primary, danger)).clicked() {
+                    match self.build() {
+                        Ok(cmd) => {
+                            self.error = None;
+                            action = Some(ToolAction::Send(cmd));
+                        }
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    action = Some(ToolAction::Close);
+                }
+            });
+        });
         action
     }
 
@@ -472,14 +503,15 @@ const QUERY_SHOWN: usize = 120;
 /// megabyte of text laid out while the pointer rests there.
 const QUERY_HOVER: usize = 10_000;
 
-/// `layout` keeps the laid-out text between frames (while the dialog waits
-/// on its command the spinner repaints every frame): coloured up to
-/// theme::MAX_HIGHLIGHT, plain beyond.
-fn code_field(ui: &mut Ui, text: &mut String, rows: usize, layout: &mut theme::CodeLayout) {
+/// A field `height` tall for code. `layout` keeps the laid-out text
+/// between frames (while the dialog waits on its command the spinner
+/// repaints every frame): coloured up to theme::MAX_HIGHLIGHT, plain beyond.
+fn code_field(ui: &mut Ui, text: &mut String, height: f32, layout: &mut theme::CodeLayout) {
     let show_id = ui.id().with("show-large-text");
     if text.len() > MAX_SHOWN && !ui.data(|d| d.get_temp::<bool>(show_id).unwrap_or(false)) {
         egui::Frame::new().fill(theme::BG).inner_margin(6.0).corner_radius(4.0).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
+            ui.set_min_height(height);
             let preview: String = text.chars().take(120).collect::<String>().replace('\n', " ");
             ui.label(RichText::new(format!("{preview} …")).font(theme::mono(13.0)).color(theme::MUTED));
             ui.horizontal(|ui| {
@@ -492,14 +524,16 @@ fn code_field(ui: &mut Ui, text: &mut String, rows: usize, layout: &mut theme::C
         return;
     }
     let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| layout.galley(ui, buf.as_str(), theme::mono(13.0), wrap);
+    let rows = (height / ui.fonts_mut(|f| f.row_height(&theme::mono(13.0)))).floor() as usize;
     egui::Frame::new().fill(theme::BG).inner_margin(6.0).corner_radius(4.0).show(ui, |ui| {
-        egui::ScrollArea::vertical().id_salt(ui.next_auto_id()).max_height(rows as f32 * 20.0).show(ui, |ui| {
-            ui.add(egui::TextEdit::multiline(text).code_editor().frame(egui::Frame::NONE).desired_width(f32::INFINITY).desired_rows(rows).layouter(&mut layouter));
+        movable::fill(height).id_salt(ui.next_auto_id()).show(ui, |ui| {
+            let out = egui::TextEdit::multiline(text).code_editor().frame(egui::Frame::NONE).desired_width(f32::INFINITY).desired_rows(rows).layouter(&mut layouter).show(ui);
+            drag_scroll::text_field(ui, &out);
         });
     });
 }
 
-fn validator_form(ui: &mut Ui, loading: bool, text: &mut String, level: &mut String, action: &mut String, layout: &mut theme::CodeLayout) -> &'static str {
+fn validator_form(ui: &mut Ui, loading: bool, text: &mut String, level: &mut String, action: &mut String, fill: f32, layout: &mut theme::CodeLayout) -> &'static str {
     if loading {
         ui.horizontal(|ui| {
             ui.spinner();
@@ -508,7 +542,7 @@ fn validator_form(ui: &mut Ui, loading: bool, text: &mut String, level: &mut Str
         return "Save";
     }
     ui.label("Validator query, e.g. { $jsonSchema: { required: [\"name\"] } } — leave { } to remove validation");
-    code_field(ui, text, 12, layout);
+    code_field(ui, text, fill, layout);
     ui.horizontal(|ui| {
         ui.label("Validation level");
         egui::ComboBox::from_id_salt("vlevel").selected_text(level.as_str()).show_ui(ui, |ui| {
@@ -527,7 +561,7 @@ fn validator_form(ui: &mut Ui, loading: bool, text: &mut String, level: &mut Str
     "Save"
 }
 
-fn bulk_form(ui: &mut Ui, b: &mut BulkState, layout: &mut theme::CodeLayout) -> &'static str {
+fn bulk_form(ui: &mut Ui, b: &mut BulkState, fill: f32, layout: &mut theme::CodeLayout) -> &'static str {
     let verb = if b.delete { "Delete" } else { "Update" };
     if !b.delete {
         ui.horizontal(|ui| {
@@ -539,7 +573,7 @@ fn bulk_form(ui: &mut Ui, b: &mut BulkState, layout: &mut theme::CodeLayout) -> 
     match b.tab {
         BulkTab::Query => {
             ui.label(format!("{verb} document(s) matching the query below:"));
-            code_field(ui, &mut b.filter, 9, layout);
+            code_field(ui, &mut b.filter, fill, layout);
             ui.horizontal(|ui| {
                 ui.label("Apply predefined query:");
                 let n = b.selected.len();
@@ -563,7 +597,7 @@ fn bulk_form(ui: &mut Ui, b: &mut BulkState, layout: &mut theme::CodeLayout) -> 
         }
         BulkTab::Update => {
             ui.label("Update command to be run on found document(s):");
-            code_field(ui, &mut b.update, 9, layout);
+            code_field(ui, &mut b.update, fill, layout);
             ui.label("Update mode:");
             let before = b.pipeline;
             ui.radio_value(&mut b.pipeline, false, "Simple Update with Update Document");

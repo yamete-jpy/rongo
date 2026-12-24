@@ -11,6 +11,8 @@ use rongo_core::{ConnId, ConnectRequest, Namespace, RequestId};
 use uuid::Uuid;
 
 use crate::doc_find::{self, DocFind};
+use crate::drag_scroll;
+use crate::movable::{self, Movable};
 use crate::theme;
 use crate::undo::{self, History};
 use crate::vault_ui::{self, CatchUp};
@@ -782,6 +784,8 @@ pub struct DocDialog {
     history: History,
     pub error: Option<String>,
     pub saving: Option<RequestId>,
+    /// Where it is, once moved or resized.
+    place: Movable,
 }
 
 pub enum DocAction {
@@ -798,7 +802,7 @@ impl DocDialog {
 
     fn new(conn: ConnId, ns: Namespace, mode: DocMode, view: Option<u64>, text: String) -> Self {
         let history = History::new(&text);
-        Self { conn, ns, mode, view, text, version: 0, layout: Default::default(), find: None, typed: false, history, error: None, saving: None }
+        Self { conn, ns, mode, view, text, version: 0, layout: Default::default(), find: None, typed: false, history, error: None, saving: None, place: Movable::default() }
     }
 
     #[cfg(test)]
@@ -820,14 +824,14 @@ impl DocDialog {
             DocMode::Edit { .. } => format!("{}  Edit document — {}", icon::PENCIL_SIMPLE, self.ns),
             DocMode::Insert => format!("{}  Add document — {}", icon::FILE_PLUS, self.ns),
         };
-        // The editor gives up height on a short window so the buttons and a
-        // few lines of error still fit. From the window, not the dialog's
-        // own last size, which would feed back into itself.
+        // Until it is resized, the editor gives up height on a short window
+        // so the buttons and a few lines of error still fit. From the
+        // window, not the dialog's own last size, which would feed back
+        // into itself.
         let window_h = (ctx.content_rect().height() - 300.0).clamp(160.0, 440.0);
         let editor = Id::new("doc-dialog").with("text");
-        let modal = Modal::new(Id::new("doc-dialog")).show(ctx, |ui| {
-            ui.set_width(720.0);
-            ui.heading(title);
+        let mut place = std::mem::take(&mut self.place);
+        let modal = place.show(ctx, Id::new("doc-dialog"), "document editor", title, vec2(720.0, window_h), |ui, fill| {
             ui.weak("Shell syntax: ObjectId(\"…\"), ISODate(\"…\"), NumberLong(\"…\"), NumberDecimal(\"…\"), Double(5).");
             ui.add_space(4.0);
             doc_find::bar(&mut self.find, ui, editor, "Find in this document", doc_find::Keys::Dialog, &self.text, self.version);
@@ -841,11 +845,12 @@ impl DocDialog {
                 }
             }
             // The find bar's height comes off the editor's: the dialog keeps its size.
-            let edit_h = window_h - if self.find.is_some() { doc_find::BAR_H } else { 0.0 };
+            let edit_h = fill - if self.find.is_some() { doc_find::BAR_H } else { 0.0 };
+            let rows = (edit_h / ui.fonts_mut(|f| f.row_height(&theme::mono(13.0)))).floor() as usize;
             let layout = &mut self.layout;
             let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| layout.galley(ui, buf.as_str(), theme::mono(13.0), wrap);
             egui::Frame::new().fill(theme::BG).inner_margin(6.0).corner_radius(4.0).show(ui, |ui| {
-                egui::ScrollArea::vertical().max_height(edit_h).min_scrolled_height(edit_h.min(300.0)).show(ui, |ui| {
+                movable::fill(edit_h).show(ui, |ui| {
                     let marks = ui.painter().add(egui::Shape::Noop);
                     // Where the selection began before this frame's typing: the text before it stays.
                     let selected_from = doc_find::edit_from(&self.find, ui.ctx(), editor);
@@ -855,7 +860,7 @@ impl DocDialog {
                         .code_editor()
                         .frame(egui::Frame::NONE)
                         .desired_width(f32::INFINITY)
-                        .desired_rows(18)
+                        .desired_rows(rows)
                         .layouter(&mut layouter)
                         .show(ui);
                     self.history.after(ui, &self.text, before, &edit);
@@ -869,6 +874,7 @@ impl DocDialog {
                         doc_find::edited(&mut self.find, ui.ctx(), &self.text, self.version, selected_from, &edit);
                     }
                     doc_find::paint(&mut self.find, ui, marks, &edit);
+                    drag_scroll::text_field(ui, &edit);
                 });
             });
             if let Some(e) = &self.error {
@@ -903,6 +909,7 @@ impl DocDialog {
                 });
             });
         });
+        self.place = place;
         if theme::may_close(&modal, self.typed) && action.is_none() && self.saving.is_none() {
             action = Some(DocAction::Close);
         }
@@ -916,33 +923,35 @@ pub struct ViewDocDialog {
     layout: theme::CodeLayout,
     /// The find bar (⌘F), while it is open.
     find: Option<DocFind>,
+    /// Where it is, once moved or resized.
+    place: Movable,
 }
 
 impl ViewDocDialog {
     pub fn new(doc: &Document) -> Self {
-        Self { text: format::doc_to_shell(doc, Style::Display), layout: Default::default(), find: None }
+        Self { text: format::doc_to_shell(doc, Style::Display), layout: Default::default(), find: None, place: Movable::default() }
     }
 
     /// Returns true when the dialog should close.
     pub fn show(&mut self, ctx: &Context) -> bool {
         let mut close = false;
         let viewer = Id::new("view-doc").with("text");
-        let modal = Modal::new(Id::new("view-doc")).show(ctx, |ui| {
-            ui.set_width(720.0);
-            ui.heading(format!("{}  View Document", icon::FILE_TEXT));
+        let title = format!("{}  View Document", icon::FILE_TEXT);
+        let modal = self.place.show(ctx, Id::new("view-doc"), "view document", title, vec2(720.0, 480.0), |ui, fill| {
             ui.add_space(4.0);
             // The text never changes: one version.
             doc_find::bar(&mut self.find, ui, viewer, "Find in this document", doc_find::Keys::Dialog, &self.text, 0);
             // The find bar's height comes off the text's: the dialog keeps its size.
-            let view_h = 480.0 - if self.find.is_some() { doc_find::BAR_H } else { 0.0 };
+            let view_h = fill - if self.find.is_some() { doc_find::BAR_H } else { 0.0 };
             let layout = &mut self.layout;
             let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| layout.galley(ui, buf.as_str(), theme::mono(13.0), wrap);
             egui::Frame::new().fill(theme::BG).inner_margin(6.0).corner_radius(4.0).show(ui, |ui| {
-                egui::ScrollArea::vertical().max_height(view_h).show(ui, |ui| {
+                movable::fill(view_h).show(ui, |ui| {
                     let marks = ui.painter().add(egui::Shape::Noop);
                     let mut view = self.text.as_str();
                     let out = egui::TextEdit::multiline(&mut view).id(viewer).code_editor().frame(egui::Frame::NONE).desired_width(f32::INFINITY).layouter(&mut layouter).show(ui);
                     doc_find::paint(&mut self.find, ui, marks, &out);
+                    drag_scroll::text_field(ui, &out);
                 });
             });
             theme::dialog_buttons(ui, |ui| {

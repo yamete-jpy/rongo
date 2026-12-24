@@ -4516,7 +4516,7 @@ dependencies = [
 
 [[package]]
 name = "rongo"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "bson",
  "crossbeam-channel",
@@ -4545,7 +4545,7 @@ dependencies = [
 
 [[package]]
 name = "rongo-core"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -4574,7 +4574,7 @@ dependencies = [
 
 [[package]]
 name = "rongo-shell"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "crossbeam-channel",
  "rongo-core",
@@ -4586,7 +4586,7 @@ dependencies = [
 
 [[package]]
 name = "rongo-sign"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "directories",
  "rongo-core",

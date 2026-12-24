@@ -1,6 +1,6 @@
 cask "rongo" do
-  version "0.1.11"
-  sha256 "956723a9dac06abda27d635105c46d38d234da7352282da5ba53606e9e443d45"
+  version "0.1.12"
+  sha256 "fe5076f5f0ceb9843afc8f404d6ff3025357174284be97d3ffacb201860ce402"
 
   url "https://github.com/yamete-jpy/rongo/releases/download/v#{version}/rongo-#{version}-arm64.dmg"
   name "rongo"

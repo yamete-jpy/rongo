@@ -11,6 +11,7 @@ use rongo_core::format::{self, Style};
 use rongo_core::conn::default_index_name;
 use rongo_core::{Command, Namespace};
 
+use crate::drag_scroll;
 use crate::theme;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -909,7 +910,11 @@ fn code(ui: &mut Ui, text: &mut String, rows: usize, layout: &mut theme::CodeLay
         .fill(theme::BG)
         .inner_margin(6.0)
         .corner_radius(4.0)
-        .show(ui, |ui| ui.add(egui::TextEdit::multiline(text).code_editor().frame(egui::Frame::NONE).desired_width(f32::INFINITY).desired_rows(rows).layouter(&mut layouter)))
+        .show(ui, |ui| {
+            let out = egui::TextEdit::multiline(text).code_editor().frame(egui::Frame::NONE).desired_width(f32::INFINITY).desired_rows(rows).layouter(&mut layouter).show(ui);
+            drag_scroll::text_field(ui, &out);
+            out.response.response
+        })
         .inner
 }
 

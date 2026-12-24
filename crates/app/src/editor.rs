@@ -11,6 +11,7 @@ use egui::{Align2, Area, Frame, Galley, Id, Key, Modifiers, Order, Rect, Sense, 
 use rongo_shell::complete::{self, Completion, Kind};
 
 use crate::doc_find::{self, DocFind};
+use crate::drag_scroll;
 use crate::undo::{self, History, Sel};
 use crate::{highlight, theme};
 
@@ -337,6 +338,7 @@ impl CodeEditor {
                     doc_find::edited(&mut self.find, ui.ctx(), &self.text, self.version, edit_from, &output);
                 }
                 doc_find::paint(&mut self.find, ui, marks, &output);
+                drag_scroll::text_field(ui, &output);
 
                 // Gutter numbers, current line and error line, for the rows
                 // in view: the rows above are only counted.

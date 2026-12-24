@@ -7,6 +7,7 @@
 mod app;
 mod dialogs;
 mod doc_find;
+mod drag_scroll;
 mod editor;
 mod export_conn;
 mod highlight;
@@ -14,6 +15,7 @@ mod history_tab;
 mod index_form;
 mod indexes;
 mod job;
+mod movable;
 mod net;
 mod operations;
 mod paste;

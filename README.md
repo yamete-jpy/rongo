@@ -81,7 +81,7 @@ brew uninstall --cask rongo          # keeps your connections, settings and hist
 brew uninstall --zap --cask rongo    # also deletes them
 ```
 
-`--zap` deletes `~/Library/Application Support/dev.rongo.rongo` (connections, settings, the password vault and Collection History), `~/Library/Application Support/rongo` (the window's size and position) and `~/Library/Caches/dev.rongo.rongo` (an update's download).
+`--zap` deletes `~/Library/Application Support/dev.rongo.rongo` (connections, settings, the password vault and Collection History), `~/Library/Application Support/rongo` (the window's size and position, and the dialogs' sizes) and `~/Library/Caches/dev.rongo.rongo` (an update's download).
 
 **Windows**: Windows Settings → Apps → rongo → Uninstall. Tick **Remove my data** to also delete your connections, settings, vault and Collection History.
 
